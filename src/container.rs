@@ -280,3 +280,269 @@ pub fn read_layout<I: ReadAt + ?Sized>(input: &I) -> Result<Layout> {
 
 /// Adapted from upstream's `test_vli.c`, `test_block_header.c`, `test_index.c` and
 /// `test_index_hash.c`: the decoding halves, with their vectors.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vli(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        while v >= 0x80 {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        out
+    }
+
+    fn corrupt<T>(r: Result<T>) -> bool {
+        matches!(r, Err(Error::Corrupt(_)))
+    }
+
+    #[test]
+    fn vli_vectors() {
+        let vectors: [(&[u8], u64); 9] = [
+            (&[0x25], 37),
+            (&[0x80, 0x56], 11008),
+            (&[0x99, 0x92, 0x20], 526_617),
+            (&[0x97, 0x83, 0x94, 0x47], 149_225_879),
+            (&[0xA6, 0x92, 0x88, 0x89, 0x32], 13_440_780_582),
+            (&[0xA9, 0x84, 0x99, 0x82, 0x94, 0x12], 623_848_604_201),
+            (&[0x90, 0x80, 0x90, 0x80, 0x90, 0x80, 0x79], 532_167_923_073_040),
+            (&[0x91, 0x87, 0xF2, 0xB2, 0xC2, 0xD2, 0x93, 0x63], 55_818_443_594_433_425),
+            (&[0x81, 0x91, 0xA1, 0xB1, 0xC1, 0xD1, 0xE1, 0xF1, 0x01], 136_100_349_976_529_025),
+        ];
+        for (bytes, value) in vectors {
+            let mut pos = 0;
+            assert_eq!(read_vli(bytes, &mut pos).expect("vli"), value);
+            assert_eq!(pos, bytes.len());
+            assert_eq!(vli(value), bytes);
+            // Bytes after it are not touched, and it can start anywhere.
+            let mut padded = vec![0xFF];
+            padded.extend_from_slice(bytes);
+            padded.extend_from_slice(&[0xFF, 0xFF]);
+            let mut pos = 1;
+            assert_eq!(read_vli(&padded, &mut pos).expect("vli"), value);
+            assert_eq!(pos, 1 + bytes.len());
+            // Cut anywhere, it runs past its field.
+            for cut in 0..bytes.len() {
+                assert!(corrupt(read_vli(&bytes[..cut], &mut 0)), "{value} cut at {cut}");
+            }
+        }
+        assert!(corrupt(read_vli(&[], &mut 0)));
+        assert!(corrupt(read_vli(&[0x80, 0x80, 0x80], &mut 0)));
+        // Not the shortest encoding; more than nine bytes; the largest value.
+        assert!(corrupt(read_vli(&[0x80, 0x00], &mut 0)));
+        assert!(corrupt(read_vli(&[0x81, 0x80, 0x00], &mut 0)));
+        assert!(corrupt(read_vli(&[0xFF; 10], &mut 0)));
+        assert!(corrupt(read_vli(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x01], &mut 0)));
+        assert_eq!(read_vli(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F], &mut 0).expect("vli"), u64::MAX >> 1);
+        assert_eq!(read_vli(&[0x00], &mut 0).expect("vli"), 0);
+    }
+
+    /// A block header from its flags and what follows them, padded and with its CRC32.
+    fn block_header(flags: u8, fields: &[u8]) -> Vec<u8> {
+        let mut h = vec![0, flags];
+        h.extend_from_slice(fields);
+        while (h.len() + 4) % 4 != 0 {
+            h.push(0);
+        }
+        h[0] = ((h.len() + 4) / 4 - 1) as u8;
+        seal(&mut h);
+        h
+    }
+
+    /// Appends the CRC32, or replaces it if `h` has one already (`fix`).
+    fn seal(h: &mut Vec<u8>) {
+        let crc = crc32(h);
+        h.extend_from_slice(&crc.to_le_bytes());
+    }
+
+    fn fix(h: &mut Vec<u8>) {
+        h.truncate(h.len() - 4);
+        seal(h);
+    }
+
+    const LZMA2_8MIB: [u8; 3] = [0x21, 0x01, 0x16];
+    const X86: [u8; 2] = [0x04, 0x00];
+
+    #[test]
+    fn block_header_fields() {
+        // LZMA2 alone.
+        let plain = block_header(0x00, &LZMA2_8MIB);
+        let h = parse_block_header(&plain).expect("header");
+        assert_eq!((h.len, h.declared_compressed, h.declared_uncompressed), (plain.len(), None, None));
+        assert_eq!(h.dict_size, 8 << 20);
+        assert!(h.pre_filters.is_empty());
+
+        // With the compressed size, then with both sizes.
+        let size = vli(4096);
+        let h = parse_block_header(&block_header(0x40, &[&size[..], &LZMA2_8MIB].concat())).expect("header");
+        assert_eq!((h.declared_compressed, h.declared_uncompressed), (Some(4096), None));
+        let h = parse_block_header(&block_header(0x80, &[&size[..], &LZMA2_8MIB].concat())).expect("header");
+        assert_eq!((h.declared_compressed, h.declared_uncompressed), (None, Some(4096)));
+        let both = block_header(0xC0, &[&vli(4096)[..], &vli(1 << 40), &LZMA2_8MIB].concat());
+        let h = parse_block_header(&both).expect("header");
+        assert_eq!((h.declared_compressed, h.declared_uncompressed), (Some(4096), Some(1 << 40)));
+
+        // Four filters, the most a block can have.
+        let four = block_header(0x03, &[&X86[..], &X86, &X86, &LZMA2_8MIB].concat());
+        let h = parse_block_header(&four).expect("header");
+        assert_eq!(h.pre_filters, vec![(4, vec![]); 3]);
+        assert_eq!(h.dict_size, 8 << 20);
+
+        // Every dictionary size code, and the first one past them.
+        for code in 0..=40u8 {
+            let h = parse_block_header(&block_header(0, &[0x21, 0x01, code])).expect("header");
+            let want = if code == 40 { u32::MAX } else { (2 | (code as u32 & 1)) << (code / 2 + 11) };
+            assert_eq!(h.dict_size, want, "code {code}");
+        }
+        assert!(corrupt(parse_block_header(&block_header(0, &[0x21, 0x01, 41]))));
+    }
+
+    #[test]
+    fn block_header_errors() {
+        let unsupported = |h: &[u8]| matches!(parse_block_header(h), Err(Error::Unsupported(_)));
+        let plain = block_header(0x00, &LZMA2_8MIB);
+
+        // A wrong CRC32 (upstream subtracts 10 from the last byte), and every single bit.
+        let mut bad = plain.clone();
+        let last = bad.len() - 1;
+        bad[last] = bad[last].wrapping_sub(10);
+        assert!(corrupt(parse_block_header(&bad)));
+        for bit in 8..plain.len() * 8 {
+            let mut bad = plain.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(corrupt(parse_block_header(&bad)), "bit {bit}");
+        }
+
+        // Non-zero padding and reserved flags may be fields of a later format version.
+        let mut padded = block_header(0x00, &[&LZMA2_8MIB[..], &[0; 4]].concat());
+        assert!(parse_block_header(&padded).is_ok());
+        let at = padded.len() - 5;
+        padded[at] = 1;
+        fix(&mut padded);
+        assert!(unsupported(&padded));
+        let mut flags = plain.clone();
+        flags[1] = 0xFF;
+        fix(&mut flags);
+        assert!(unsupported(&flags));
+        for bit in [0x04, 0x08, 0x10, 0x20] {
+            let mut flags = plain.clone();
+            flags[1] = bit;
+            fix(&mut flags);
+            assert!(unsupported(&flags), "flag {bit:#x}");
+        }
+
+        // The last filter must be LZMA2, and LZMA2 must be last.
+        assert!(unsupported(&block_header(0x00, &X86)));
+        assert!(unsupported(&block_header(0x01, &[&LZMA2_8MIB[..], &X86].concat())));
+        // More filters announced than present: the next ID is read from the padding.
+        assert!(parse_block_header(&block_header(0x01, &LZMA2_8MIB)).is_err());
+
+        // A filter ID of 2^62 or more is not a valid ID at all.
+        let huge = [&vli(1 << 62)[..], &[0x00], &LZMA2_8MIB].concat();
+        assert!(corrupt(parse_block_header(&block_header(0x01, &huge))));
+        let below = [&vli((1 << 62) - 1)[..], &[0x00], &LZMA2_8MIB].concat();
+        assert_eq!(parse_block_header(&block_header(0x01, &below)).expect("header").pre_filters[0].0, (1 << 62) - 1);
+
+        // LZMA2 properties: one byte exactly; a size that runs past the header.
+        assert!(corrupt(parse_block_header(&block_header(0x00, &[0x21, 0x00]))));
+        assert!(corrupt(parse_block_header(&block_header(0x00, &[0x21, 0x02, 0x16, 0x00]))));
+        let mut cut = vec![1, 0x00, 0x21, 0x01];
+        seal(&mut cut);
+        assert!(corrupt(parse_block_header(&cut)));
+        assert!(corrupt(parse_block_header(&block_header(0x00, &[0x21, 0x7F, 0x16]))));
+        // A size field that does not end, or is not minimal.
+        assert!(corrupt(parse_block_header(&block_header(0x40, &[&[0x80, 0x00][..], &LZMA2_8MIB].concat()))));
+        assert!(corrupt(parse_block_header(&block_header(0x40, &[&[0xFF; 10][..], &LZMA2_8MIB].concat()))));
+    }
+
+    fn index(records: &[(u64, u64)]) -> Vec<u8> {
+        let mut idx = vec![0];
+        idx.extend(vli(records.len() as u64));
+        for &(unpadded, uncompressed) in records {
+            idx.extend(vli(unpadded));
+            idx.extend(vli(uncompressed));
+        }
+        while idx.len() % 4 != 0 {
+            idx.push(0);
+        }
+        seal(&mut idx);
+        idx
+    }
+
+    #[test]
+    fn index_against_the_blocks_seen() {
+        // `test_lzma_index_decoder`: four records.
+        let records: Vec<(u64, u64)> = (1..=4).map(|i| (0x1000 * i, 0x100 * i)).collect();
+        let idx = index(&records);
+        assert_eq!(idx.len(), 24);
+        assert_eq!(check_index(&idx, &records).expect("index"), 24);
+        // Bytes after the index are not its business (`test_lzma_index_buffer_decode`).
+        let mut longer = idx.clone();
+        longer.extend_from_slice(&[0xAB; 16]);
+        assert_eq!(check_index(&longer, &records).expect("index"), 24);
+        // One byte short.
+        assert!(matches!(check_index(&idx[..23], &records), Err(Error::Truncated)));
+        // The indicator, a byte in the middle, the padding, the CRC32: upstream's four, and
+        // then every bit of the index.
+        for at in [0, idx.len() / 2, idx.len() - 5, idx.len() - 1] {
+            let mut bad = idx.clone();
+            bad[at] ^= 1;
+            assert!(check_index(&bad, &records).is_err(), "byte {at}");
+        }
+        for bit in 0..idx.len() * 8 {
+            let mut bad = idx.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(check_index(&bad, &records).is_err(), "bit {bit}");
+        }
+        // Non-zero padding with a CRC32 that matches it.
+        let mut bad = idx.clone();
+        let at = bad.len() - 5;
+        assert_eq!(bad[at], 0);
+        bad[at] = 1;
+        fix(&mut bad);
+        assert!(corrupt(check_index(&bad, &records)));
+
+        // `test_lzma_index_hash_decode`: an index is right only for exactly the blocks seen.
+        let unpadded = [5u64, 1000, 4000, 8000, 16000, 32000];
+        let uncompressed = [1u64, 500, 8000, 20, 1, 500];
+        let all: Vec<(u64, u64)> = unpadded.into_iter().zip(uncompressed).collect();
+        for n in [0, 1, 2, 3, 5, 6] {
+            let idx = index(&all[..n]);
+            assert_eq!(check_index(&idx, &all[..n]).expect("index"), idx.len() as u64, "{n} records");
+            // One block more or fewer than the index lists.
+            if n < 6 {
+                assert!(corrupt(check_index(&idx, &all[..n + 1])), "{n} records, {} blocks", n + 1);
+            }
+            if n > 0 {
+                assert!(corrupt(check_index(&idx, &all[..n - 1])), "{n} records, {} blocks", n - 1);
+            }
+            // Either size of any record off by one, in the index or in the blocks.
+            for i in 0..n {
+                for which in 0..2 {
+                    let mut other = all[..n].to_vec();
+                    if which == 0 {
+                        other[i].0 += 1;
+                    } else {
+                        other[i].1 += 1;
+                    }
+                    assert!(corrupt(check_index(&idx, &other)), "{n} records, block {i}");
+                    assert!(corrupt(check_index(&index(&other), &all[..n])), "{n} records, record {i}");
+                }
+            }
+        }
+
+        // `test_lzma_index_hash_size` and `test_decode_empty_and_append`: sizes of small indexes.
+        assert_eq!(index(&[]), [0, 0, 0, 0, 0x1C, 0xDF, 0x44, 0x21]);
+        assert_eq!(index(&[]).len(), 8);
+        assert_eq!(index(&[(5, 1)]).len(), 8);
+        assert_eq!(index(&[(5, 1), (5, 1)]).len(), 12);
+        assert_eq!(index(&[(5, 1), (5, 1), (0x10000, 0x10000)]).len(), 16);
+        // A record count far beyond the bytes present (as in `bad-0-index-1.xz`).
+        let mut huge = vec![0];
+        huge.extend(vli(u64::MAX >> 1));
+        huge.extend_from_slice(&[0; 16]);
+        assert!(corrupt(check_index(&huge, &[])));
+    }
+}
