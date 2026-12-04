@@ -1,0 +1,18 @@
+[package]
+name = "blazing-xz"
+version = "0.1.0"
+edition = "2021"
+description = "Fast decompression of .xz, .lzma and .lz data, in pure Rust"
+license = "MIT"
+
+[lib]
+name = "blazing_xz"
+
+[dependencies]
+# Pure Rust, no dependencies of its own. Used for its hardware-accelerated checksums.
+xz-native = "1.2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = 1
