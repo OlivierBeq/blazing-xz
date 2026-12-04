@@ -1,10 +1,12 @@
 //! Fast decompression of `.xz` data, in pure Rust.
 
 pub mod check;
+pub mod container;
 pub mod error;
 pub mod input;
 pub mod scan;
 
 pub use crate::check::CheckKind;
+pub use crate::container::{read_layout, Block, Layout};
 pub use crate::error::{Error, Result};
 pub use crate::input::{FileInput, ReadAt};
