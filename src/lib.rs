@@ -1,5 +1,6 @@
 //! Fast decompression of `.xz` data, in pure Rust.
 
+pub mod block;
 pub mod check;
 pub mod container;
 pub mod error;
