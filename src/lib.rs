@@ -5,6 +5,7 @@ pub mod container;
 pub mod error;
 pub mod input;
 pub mod scan;
+mod winbuf;
 
 pub use crate::check::CheckKind;
 pub use crate::container::{read_layout, Block, Layout};
