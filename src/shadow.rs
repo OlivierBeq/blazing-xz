@@ -548,3 +548,96 @@ pub fn decode_chunk_far(
     far.min_dist = asked;
     res
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    #[test]
+    fn hash_gives_each_value_its_code() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        let mut found = 0;
+        for case in 0..2000 {
+            let mut top = [0u8; 15];
+            if case == 0 {
+                top.copy_from_slice(b"0123456789\t.-\r\n");
+            } else {
+                let mut all: Vec<u8> = (0..=255).collect();
+                for i in 0..15 {
+                    let j = rng.random_range(i..256);
+                    all.swap(i, j);
+                    // Half of the cases: values from a few rows, as text has.
+                    top[i] = if case % 2 == 0 { all[i] } else { 0x20 + (all[i] & 0x3F) };
+                }
+                let mut s = top.to_vec();
+                s.sort_unstable();
+                s.dedup();
+                if s.len() < 15 {
+                    continue;
+                }
+            }
+            let Some((hash, by_code)) = find_hash(&top) else { continue };
+            found += 1;
+            let code = Code::new(&by_code);
+            for b in 0..=255u8 {
+                let h = hash.lo[(b & 15) as usize] ^ hash.hi[(b >> 4) as usize];
+                if top.contains(&b) {
+                    assert!(h < 15 && code.dec[h as usize] == b && code.enc[b as usize] == h);
+                } else {
+                    assert!(code.enc[b as usize] == 15);
+                }
+            }
+        }
+        assert!(found > 500, "found {found}");
+        // A set with no hash: 3 high nibbles times 5 low nibbles.
+        let mut grid = [0u8; 15];
+        for (i, g) in grid.iter_mut().enumerate() {
+            *g = ((i / 5) << 4 | (i % 5)) as u8;
+        }
+        assert!(find_hash(&grid).is_none());
+    }
+
+    #[test]
+    fn pack_and_flush_agree_with_the_bytes() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(9);
+        let top = *b"0123456789\t.-\r\n";
+        let (hash, by_code) = find_hash(&top).expect("hash");
+        let code = Code::new(&by_code);
+        let n = 1 << 16;
+        // One byte in 60 is outside the code.
+        let data: Vec<u8> = (0..n).map(|_| if rng.random_range(0..60) == 0 { b'A' + rng.random_range(0..26) } else { top[rng.random_range(0..15)] }).collect();
+        for simd in [false, simd_available()] {
+            // A ring of `n` positions that starts anywhere, packed in pieces of odd and even
+            // lengths.
+            let off = rng.random_range(0..n);
+            let mut sh = vec![0xFFu8; n / 2 + MIRROR];
+            let mut at = 0;
+            while at < n - 1 {
+                let len = rng.random_range(0..300).min(n - 1 - at);
+                pack(&mut sh, &code, Some(&hash), simd, (at + off) & (n - 1), &data[at..at + len]);
+                at += len;
+            }
+            for i in 0..n - 1 {
+                let r = (i + off) & (n - 1);
+                assert_eq!((sh[r >> 1] >> ((r & 1) * 4)) & 15, code.enc[data[i] as usize], "position {i}");
+            }
+            assert_eq!(sh[..MIRROR], sh[n / 2..]);
+            let mut far = Far::new(&sh, off, &code, 16, simd);
+            let mut buf = data.clone();
+            buf.resize(n + 600, 0);
+            for _ in 0..40000 {
+                let len = rng.random_range(1..=273usize);
+                let s = rng.random_range(0..n - 300);
+                let dist = n - s;
+                let pair = far.flush(&mut buf, n, dist, len);
+                assert_eq!(&buf[n..n + len], &data[s..s + len]);
+                assert_eq!(pair, data[s + len - 1] as u32 | (data[s + len] as u32) << 8);
+                let pair = far.short_rep(&mut buf, n, dist);
+                assert_eq!(pair, data[s] as u32 | (data[s + 1] as u32) << 8);
+                assert_eq!(buf[n], data[s]);
+            }
+            assert!(far.served > 2000 && far.fallbacks > 2000);
+        }
+    }
+}
