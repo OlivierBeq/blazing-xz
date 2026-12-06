@@ -1125,3 +1125,9 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc>(
     model.reps = [rep0, rep1, rep2, rep3];
     Ok(())
 }
+
+
+/// A packed shadow of the byte window for far match sources.
+#[path = "shadow.rs"]
+pub mod shadow;
+use shadow::{FarSrc, NoFar};
