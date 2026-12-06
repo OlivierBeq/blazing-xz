@@ -79,3 +79,23 @@ fn concatenated_streams_with_padding() {
     want.extend_from_slice(&vec![b'z'; 100_000]);
     assert_eq!(ours(&xz), want);
 }
+
+#[test]
+fn corruption_is_an_error_never_wrong_output() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let data = float_csv(&mut rng, 800, 30);
+    let xz = xz_native::compress(&data, 6).unwrap();
+    for _ in 0..300 {
+        let mut bad = xz.clone();
+        let i = rng.random_range(0..bad.len());
+        bad[i] ^= 1 << rng.random_range(0..8);
+        let mut out = Vec::new();
+        if decompress(&bad[..], &mut out, Options::default()).is_ok() {
+            assert!(out == data, "flipped bit at {i} decoded to different data without an error");
+        }
+    }
+    for cut in [0, 5, 12, 40, xz.len() / 2, xz.len() - 1] {
+        let mut out = Vec::new();
+        assert!(decompress(&xz[..cut], &mut out, Options::default()).is_err(), "truncated at {cut}");
+    }
+}
