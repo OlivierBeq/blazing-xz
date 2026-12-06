@@ -589,3 +589,86 @@ fn riscv(buf: &mut [u8], now_pos: u32) -> usize {
     }
     i
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain(filters: &[(u64, &[u8])]) -> Result<FilterChain> {
+        let v: Vec<(u64, Vec<u8>)> = filters.iter().map(|(id, p)| (*id, p.to_vec())).collect();
+        FilterChain::new(&v)
+    }
+
+    #[test]
+    fn new_checks_ids_and_properties() {
+        assert!(chain(&[]).unwrap().is_empty());
+        for id in 0x04..=0x0B {
+            assert!(!chain(&[(id, &[])]).unwrap().is_empty());
+            assert!(chain(&[(id, &[0, 0, 0, 0])]).is_ok());
+            for bad in [&[0u8][..], &[0, 0], &[0, 0, 0], &[0, 0, 0, 0, 0]] {
+                assert!(matches!(chain(&[(id, bad)]), Err(Error::Corrupt(_))), "{id:#x} {bad:?}");
+            }
+        }
+        for (id, align) in [(0x04u64, 1u32), (0x05, 4), (0x06, 16), (0x07, 4), (0x08, 2), (0x09, 4), (0x0A, 4), (0x0B, 2)] {
+            for start in [1u32, 2, 4, 8, 16, 0x1000, 0xFFFF_FFF0, 0xFFFF_FFFF, 6, 12, 24] {
+                let r = chain(&[(id, &start.to_le_bytes())]);
+                if start % align == 0 {
+                    assert!(r.is_ok(), "{id:#x} {start}");
+                } else {
+                    assert!(matches!(r, Err(Error::Corrupt(_))), "{id:#x} {start}");
+                }
+            }
+        }
+        for d in [0u8, 1, 255] {
+            assert!(chain(&[(0x03, &[d])]).is_ok());
+        }
+        assert!(matches!(chain(&[(0x03, &[])]), Err(Error::Corrupt(_))));
+        assert!(matches!(chain(&[(0x03, &[0, 0])]), Err(Error::Corrupt(_))));
+        for id in [0u64, 1, 2, 0x0C, 0x21, 0x4000_0000_0000_0000] {
+            assert!(matches!(chain(&[(id, &[])]), Err(Error::Unsupported(_))), "{id:#x}");
+        }
+        assert!(matches!(chain(&[(0x04, &[]), (0x7F, &[])]), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn x86_call_is_made_relative_again() {
+        // CALL to absolute 0x1000 at offset 0x100: relative 0x1000 - 0x105.
+        let mut c = chain(&[(0x04, &0x100u32.to_le_bytes())]).unwrap();
+        let mut out = Vec::new();
+        let mut emit = |b: &[u8]| {
+            out.extend_from_slice(b);
+            Ok(())
+        };
+        c.push(&[0xE8, 0x00, 0x10, 0x00, 0x00, 0x90, 0x90], &mut emit).unwrap();
+        c.push(&[0x90, 0x90, 0x90], &mut emit).unwrap();
+        c.finish(&mut emit).unwrap();
+        assert_eq!(out, [0xE8, 0xFB, 0x0E, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90]);
+    }
+
+    #[test]
+    fn delta_matches_the_definition_for_every_distance() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for dist in 1..=256usize {
+            let mut want = data.clone();
+            for i in dist..want.len() {
+                want[i] = want[i].wrapping_add(want[i - dist]);
+            }
+            let mut c = chain(&[(0x03, &[(dist - 1) as u8])]).unwrap();
+            let mut out = Vec::new();
+            let mut emit = |b: &[u8]| {
+                out.extend_from_slice(b);
+                Ok(())
+            };
+            let mut at = 0;
+            let mut step = dist % 7;
+            while at < data.len() {
+                let n = (step * 37 % 301).min(data.len() - at);
+                c.push(&data[at..at + n], &mut emit).unwrap();
+                at += n;
+                step += 1;
+            }
+            c.finish(&mut emit).unwrap();
+            assert!(out == want, "distance {dist}");
+        }
+    }
+}
