@@ -592,6 +592,124 @@ fn two_bcj_filters_pass_the_held_tail_on() {
 // The xz command line (liblzma itself)
 // ---------------------------------------------------------------------------------------
 
+/// Runs `xz` with `args` on `input` and returns its output, or `None` if it cannot be run.
+fn xz(args: &[String], input: &[u8]) -> Option<Vec<u8>> {
+    let mut child = Command::new("xz").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let mut stdin = child.stdin.take().expect("stdin");
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let out = child.wait_with_output().expect("xz output");
+    writer.join().expect("writer");
+    assert!(out.status.success(), "xz {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    Some(out.stdout)
+}
+
+fn xz_missing() -> bool {
+    if xz(&["--version".to_string()], &[]).is_none() {
+        eprintln!("note: the xz command is not available; liblzma cross-check skipped");
+        return true;
+    }
+    false
+}
+
+/// The `xz` options and the block-header form of a chain given as `(arch or None for delta,
+/// start offset or delta distance)`.
+fn xz_chain(chain: &[(Option<&Arch>, u32)]) -> (Vec<String>, Filters) {
+    let mut args = Vec::new();
+    let mut filters = Vec::new();
+    for &(a, n) in chain {
+        match a {
+            Some(a) => {
+                let flag = a.xz_flag.expect("filter known to xz");
+                args.push(if n == 0 { flag.to_string() } else { format!("{flag}=start={n}") });
+                filters.push((a.id, if n == 0 { Vec::new() } else { n.to_le_bytes().to_vec() }));
+            }
+            None => {
+                args.push(format!("--delta=dist={n}"));
+                filters.push((DELTA, vec![(n - 1) as u8]));
+            }
+        }
+    }
+    (args, filters)
+}
+
+#[test]
+fn files_encoded_by_xz_are_restored() {
+    if xz_missing() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9);
+    let x86 = arch(BcjKind::X86);
+    let arm64 = arch(BcjKind::Arm64);
+    let real = real_x86().swap_remove(0).1;
+    let mut cases: Vec<(XzChain, Vec<u8>)> = Vec::new();
+    for a in ARCHS.iter().filter(|a| a.xz_flag.is_some()) {
+        for start in [0, a.start] {
+            cases.push((vec![(Some(a), start)], code_like(a.kind, &mut rng, 300_007)));
+            cases.push((vec![(Some(a), start)], code_like(a.kind, &mut rng, 37)));
+        }
+    }
+    cases.push((vec![(Some(x86), 0)], real.clone()));
+    cases.push((vec![(None, 1), (Some(x86), 0)], real.clone()));
+    cases.push((vec![(Some(x86), x86.start), (None, 4)], real.clone()));
+    cases.push((vec![(None, 4), (Some(arm64), 0)], code_like(BcjKind::Arm64, &mut rng, 300_002)));
+    cases.push((vec![(None, 256)], real[..200_000].to_vec()));
+    for (chain, data) in &cases {
+        let (mut args, filters) = xz_chain(chain);
+        args.extend(["--lzma2=preset=0".to_string(), "-T1".to_string(), "-c".to_string()]);
+        let packed = xz(&args, data).expect("xz");
+        let blocks = lzma2_output(&packed);
+        assert_eq!(blocks.len(), 1, "{args:?}");
+        assert_eq!(blocks[0].0, filters, "{args:?}: filters in the block header");
+        assert!(data.len() < 100 || blocks[0].1 != *data, "{args:?}: nothing was converted");
+        check_all_splits(&filters, &blocks[0].1, data, &format!("xz {args:?}"));
+    }
+}
+
+#[test]
+fn decoding_arbitrary_bytes_matches_liblzma() {
+    if xz_missing() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(10);
+    let x86 = arch(BcjKind::X86);
+    let arm64 = arch(BcjKind::Arm64);
+    let ia64 = arch(BcjKind::Ia64);
+    let thumb = arch(BcjKind::ArmThumb);
+    let mut chains: Vec<(XzChain, BcjKind)> = Vec::new();
+    for a in ARCHS.iter().filter(|a| a.xz_flag.is_some()) {
+        chains.push((vec![(Some(a), 0)], a.kind));
+        chains.push((vec![(Some(a), a.start)], a.kind));
+        chains.push((vec![(Some(a), 0u32.wrapping_sub(a.align * 16))], a.kind));
+    }
+    chains.push((vec![(None, 1), (Some(x86), 0)], BcjKind::X86));
+    chains.push((vec![(Some(x86), 5), (None, 3)], BcjKind::X86));
+    chains.push((vec![(None, 4), (Some(arm64), 0)], BcjKind::Arm64));
+    chains.push((vec![(Some(x86), 0), (Some(arm64), 0)], BcjKind::Arm64));
+    chains.push((vec![(Some(arm64), 0), (Some(x86), 0), (None, 2)], BcjKind::X86));
+    chains.push((vec![(Some(thumb), 2), (Some(ia64), 16), (Some(x86), 1)], BcjKind::X86));
+    chains.push((vec![(None, 1)], BcjKind::X86));
+    chains.push((vec![(None, 255), (None, 2)], BcjKind::X86));
+    // A raw LZMA2 stream carries no filters: `xz --format=raw -d` applies whichever it is
+    // told to, which makes liblzma decode bytes that no BCJ encoder produced.
+    let raw_opts = RawOptions::preset(RawMethod::Lzma2, 0).expect("preset");
+    for (chain, kind) in &chains {
+        for len in [0usize, 3, 4, 5, 6, 17, 31, 32, 33, 150_000 + rng.random_range(0..64usize)] {
+            let data = hostile(*kind, &mut rng, len);
+            let stream = xz_native::compress_raw(&data, &raw_opts).expect("raw LZMA2");
+            let (mut args, filters) = xz_chain(chain);
+            args.splice(0..0, ["--format=raw".to_string(), "-dc".to_string()]);
+            args.push("--lzma2=dict=1MiB".to_string());
+            let want = xz(&args, &stream).expect("xz");
+            assert_eq!(want.len(), data.len(), "{args:?}");
+            assert!(len < 1000 || want != data, "{args:?}: liblzma converted nothing");
+            check_all_splits(&filters, &data, &want, &format!("xz {args:?} length {len}"));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // FilterChain::new
 // ---------------------------------------------------------------------------------------
