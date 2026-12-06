@@ -99,3 +99,67 @@ fn corruption_is_an_error_never_wrong_output() {
         assert!(decompress(&xz[..cut], &mut out, Options::default()).is_err(), "truncated at {cut}");
     }
 }
+
+/// Output several times the size of the window, with matches reaching back to the far end of
+/// an 8 MiB dictionary: the window slides several times (on Linux by moving its pages, see
+/// `src/winbuf.rs`), and what a match reads after a slide must be what was written before it.
+#[test]
+fn window_slides_keep_the_history() {
+    let mut rng = StdRng::seed_from_u64(41);
+    let mut data = vec![0u8; 2 << 20];
+    rng.fill(&mut data[..]);
+    while data.len() < 44 << 20 {
+        let reach = data.len().min(8 << 20);
+        let back = if rng.random_range(0..4) == 0 { reach - rng.random_range(0..4096.min(reach - 1)) } else { rng.random_range(1..=reach) };
+        let len = rng.random_range(8..400);
+        let from = data.len() - back;
+        for k in 0..len {
+            data.push(data[from + k]);
+        }
+        for _ in 0..rng.random_range(0..3) {
+            data.push(rng.random());
+        }
+    }
+    let xz = xz_native::compress(&data, 6).expect("encode");
+    // Both kinds of slide (the mode is global: other tests running meanwhile get either kind,
+    // and both are correct).
+    for mode in [0, 2, 1] {
+        blazing_xz::block::WIN_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+        assert!(ours(&xz) == data, "window mode {mode}: output differs");
+    }
+}
+
+/// Matches reaching more than 1 MiB back are copied late (see `DEFER_MIN_DIST` in
+/// `src/lzma.rs`): followed by literals, by near and far matches, by reps, and at chunk ends.
+#[test]
+fn far_matches_followed_by_every_kind_of_symbol() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let mut data = vec![0u8; 3 << 20];
+    rng.fill(&mut data[..]);
+    for i in 0..60_000 {
+        let far = rng.random_range(0..3) != 0;
+        let back = if far { rng.random_range(1 << 20..data.len()) } else { rng.random_range(1..4000) };
+        let len = if i % 50 == 0 { rng.random_range(2..600) } else { rng.random_range(2..24) };
+        let from = data.len() - back;
+        for k in 0..len {
+            data.push(data[from + k]);
+        }
+        for _ in 0..[0, 0, 1, 1, 2, 5][rng.random_range(0..6)] {
+            data.push(rng.random());
+        }
+    }
+    for preset in [6, 9] {
+        let xz = xz_native::compress(&data, preset).expect("encode");
+        assert!(ours(&xz) == data, "preset {preset}: output differs");
+        // Corrupt data must still be an error or the right output, with copies pending.
+        for _ in 0..40 {
+            let mut bad = xz.clone();
+            let i = rng.random_range(bad.len() / 2..bad.len());
+            bad[i] ^= 1 << rng.random_range(0..8);
+            let mut out = Vec::new();
+            if decompress(&bad[..], &mut out, Options::default()).is_ok() {
+                assert!(out == data, "flipped bit at {i} decoded to different data without an error");
+            }
+        }
+    }
+}
