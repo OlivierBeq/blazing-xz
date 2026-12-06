@@ -518,6 +518,76 @@ fn undelta(buf: &mut [u8], dist: usize) {
     }
 }
 
+#[test]
+fn decoding_arbitrary_bytes_matches_xz_native_converters() {
+    let mut rng = StdRng::seed_from_u64(6);
+    for a in &ARCHS {
+        for round in 0..6 {
+            let len = [0usize, 1, 4, 5, 15, 16, 17, 33][rng.random_range(0..8usize)] + if round < 2 { 0 } else { rng.random_range(0..300_000) };
+            let data = if round % 2 == 0 { hostile(a.kind, &mut rng, len) } else { code_like(a.kind, &mut rng, len) };
+            for start in [0, a.start, 0u32.wrapping_sub(a.align * 16)] {
+                let props = if start == 0 { Vec::new() } else { start.to_le_bytes().to_vec() };
+                let mut want = data.clone();
+                // Converts all but an undecidable tail, which stays as it is.
+                a.kind.decode(start, &mut want);
+                check_all_splits(&vec![(a.id, props.clone())], &data, &want, &format!("{} start {start:#x} length {len}", a.name));
+
+                // With a delta filter on either side. File order is the reverse of the
+                // decoding order.
+                let mut want = data.clone();
+                a.kind.decode(start, &mut want);
+                undelta(&mut want, 2);
+                check_all_splits(&vec![(DELTA, vec![1]), (a.id, props.clone())], &data, &want, &format!("delta+{} length {len}", a.name));
+                let mut want = data.clone();
+                undelta(&mut want, 7);
+                a.kind.decode(start, &mut want);
+                check_all_splits(&vec![(a.id, props.clone()), (DELTA, vec![6])], &data, &want, &format!("{}+delta length {len}", a.name));
+            }
+        }
+    }
+}
+
+#[test]
+fn x86_state_survives_any_split() {
+    // Dense in E8/E9/00/FF, cut into pushes of one to nine bytes: every push ends within a
+    // few bytes of a candidate, so the filter's memory of skipped candidates is always live.
+    let mut rng = StdRng::seed_from_u64(7);
+    for seed in 0..40u32 {
+        let data = hostile(BcjKind::X86, &mut rng, 30_000 + seed as usize);
+        let start = seed.wrapping_mul(0x0123_4567);
+        let mut want = data.clone();
+        BcjKind::X86.decode(start, &mut want);
+        let filters = vec![(0x04u64, start.to_le_bytes().to_vec())];
+        for split in [Split::UpTo(1), Split::UpTo(2), Split::UpTo(9), Split::UpTo(70_000)] {
+            let got = run_chain(&mut FilterChain::new(&filters).unwrap(), &data, split, &mut rng);
+            assert!(got == want, "seed {seed} split {split:?}");
+        }
+    }
+}
+
+#[test]
+fn two_bcj_filters_pass_the_held_tail_on() {
+    // The first decoding stage releases its last bytes unconverted at the end of the block;
+    // the second stage must still see them as input, as in liblzma.
+    let mut rng = StdRng::seed_from_u64(8);
+    for (first, second) in [(BcjKind::Arm64, BcjKind::X86), (BcjKind::X86, BcjKind::Arm), (BcjKind::Ia64, BcjKind::X86), (BcjKind::RiscV, BcjKind::ArmThumb), (BcjKind::X86, BcjKind::X86)] {
+        for len in (0..64).chain([1000, 1001, 1002, 1003, 70_001]) {
+            let mut data = hostile(first, &mut rng, len);
+            // End on convertible x86 calls, so that the tail matters to an x86 stage.
+            if len >= 16 {
+                data[len - 10..len - 5].copy_from_slice(&[0xE8, 0x44, 0x33, 0x22, 0x00]);
+                data[len - 5..].copy_from_slice(&[0xE8, 0x04, 0x03, 0x02, 0xFF]);
+            }
+            let mut want = data.clone();
+            first.decode(0, &mut want);
+            second.decode(0, &mut want);
+            // File order: the filter decoded second comes first.
+            let filters = vec![(arch(second).id, Vec::new()), (arch(first).id, Vec::new())];
+            check_all_splits(&filters, &data, &want, &format!("{first:?} then {second:?}, length {len}"));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // The xz command line (liblzma itself)
 // ---------------------------------------------------------------------------------------
