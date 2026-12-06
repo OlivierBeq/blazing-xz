@@ -713,3 +713,60 @@ fn decoding_arbitrary_bytes_matches_liblzma() {
 // ---------------------------------------------------------------------------------------
 // FilterChain::new
 // ---------------------------------------------------------------------------------------
+
+#[test]
+fn new_rejects_unknown_ids_and_bad_properties() {
+    use blazing_xz::Error;
+    let new = |id: u64, props: &[u8]| FilterChain::new(&[(id, props.to_vec())]);
+
+    assert!(FilterChain::new(&[]).expect("no filters").is_empty());
+    for id in [0u64, 1, 2, 0x0C, 0x20, 0x21, 0x22, 0x0400, u64::MAX >> 1] {
+        assert!(matches!(new(id, &[]), Err(Error::Unsupported(_))), "id {id:#x}");
+        assert!(matches!(new(id, &[0, 0, 0, 0]), Err(Error::Unsupported(_))), "id {id:#x}");
+    }
+    // An unknown id anywhere in the chain.
+    assert!(matches!(FilterChain::new(&[(0x04, vec![]), (0x0C, vec![])]), Err(Error::Unsupported(_))));
+    assert!(matches!(FilterChain::new(&[(0x0C, vec![]), (0x03, vec![0])]), Err(Error::Unsupported(_))));
+
+    // Delta: exactly one byte, any value.
+    for d in 0..=255u8 {
+        assert!(!new(DELTA, &[d]).expect("delta").is_empty());
+    }
+    for props in [&[][..], &[0, 0], &[1, 2, 3, 4]] {
+        assert!(matches!(new(DELTA, props), Err(Error::Corrupt(_))), "delta {props:?}");
+    }
+
+    // BCJ: no properties, or a four-byte start offset that is a multiple of the alignment.
+    for a in &ARCHS {
+        assert!(new(a.id, &[]).is_ok(), "{}", a.name);
+        for len in [1usize, 2, 3, 5, 8] {
+            assert!(matches!(new(a.id, &vec![0; len]), Err(Error::Corrupt(_))), "{} with {len} property bytes", a.name);
+        }
+        for start in [0u32, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 0x1000, 0x1001, 0x8000_0000, 0xFFFF_FFF0, 0xFFFF_FFFE, 0xFFFF_FFFF, a.start] {
+            let r = new(a.id, &start.to_le_bytes());
+            if start % a.align == 0 {
+                assert!(r.is_ok(), "{} start {start:#x}", a.name);
+                // The same answer as xz-native (liblzma's rule).
+                assert!(Filter::bcj_with_start_offset(a.kind, start).is_ok());
+            } else {
+                assert!(matches!(r, Err(Error::Corrupt(_))), "{} start {start:#x}", a.name);
+                assert!(Filter::bcj_with_start_offset(a.kind, start).is_err());
+            }
+        }
+    }
+    // A bad filter after a good one.
+    assert!(matches!(FilterChain::new(&[(DELTA, vec![0]), (0x07, vec![2, 0, 0, 0])]), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn start_offset_is_the_address_of_the_first_byte() {
+    // An x86 CALL stored as the absolute target 0x1000, at offset 0x100 of the file.
+    let filtered = [0xE8, 0x00, 0x10, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90];
+    let mut rng = StdRng::seed_from_u64(11);
+    let run = |start: u32, rng: &mut StdRng| run_chain(&mut FilterChain::new(&[(0x04, start.to_le_bytes().to_vec())]).unwrap(), &filtered, Split::UpTo(3), rng);
+    assert_eq!(run(0x100, &mut rng), [0xE8, 0xFB, 0x0E, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90]);
+    assert_eq!(run(0, &mut rng), [0xE8, 0xFB, 0x0F, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90]);
+    // An empty chain passes everything through.
+    let mut chain = FilterChain::new(&[]).unwrap();
+    assert_eq!(run_chain(&mut chain, &filtered, Split::UpTo(4), &mut rng), filtered);
+}
