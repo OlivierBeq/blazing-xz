@@ -1131,3 +1131,93 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc>(
 #[path = "shadow.rs"]
 pub mod shadow;
 use shadow::{FarSrc, NoFar};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    /// The update table must equal the arithmetic update for every counter value.
+    #[test]
+    fn counter_table_matches_the_arithmetic() {
+        for p in 0..2048u32 {
+            assert_eq!(next_prob(p, false), p + ((2048 - p) >> 5));
+            assert_eq!(next_prob(p, true), p - (p >> 5));
+        }
+        // Values no valid model holds stay inside the table.
+        for p in [2048u32, 4095, 65535] {
+            let _ = (next_prob(p, false), next_prob(p, true));
+        }
+    }
+
+    /// The division form of direct-bit decoding must agree with the bit-by-bit form in the
+    /// bits, the range, the code and the bytes consumed, from every state a valid stream can
+    /// be in (`code < range` throughout).
+    #[test]
+    fn direct_bits_by_division_match_the_loop() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let mut checked = 0;
+        for case in 0..400_000u32 {
+            let mut inp = [0u8; 16 + INPUT_PAD];
+            rng.fill(&mut inp[..16]);
+            // Ranges the decoder can hold: normalised, or one step below (not yet normalised).
+            let range: u32 = match case % 4 {
+                0 => rng.random_range(1 << 16..1 << 24),
+                1 => rng.random_range(1 << 24..=u32::MAX),
+                2 => (rng.random_range(1u32 << 16..1 << 24)) << 8,
+                _ => rng.random_range(1 << 24..1 << 25),
+            };
+            let code = if case % 7 == 0 { range - 1 - rng.random_range(0..range.min(300)) } else { rng.random_range(0..range) };
+            let n = rng.random_range(1..=26);
+            let new = |inp: &[u8]| Rc { range, code, ptr: inp.as_ptr(), end: inp[16..].as_ptr(), _inp: PhantomData };
+
+            // Reference: the plain loop, also checking that `code < range` holds throughout.
+            let mut a = new(&inp);
+            let mut bits = 0u32;
+            let mut valid = true;
+            for _ in 0..n {
+                a.normalize();
+                a.range >>= 1;
+                let one = a.code >= a.range;
+                if one {
+                    a.code -= a.range;
+                }
+                valid &= a.code < a.range;
+                bits = (bits << 1) | one as u32;
+            }
+            if !valid {
+                continue;
+            }
+            // The division form also normalises, unless it falls back on the loop: compare
+            // the two states after a normalisation.
+            a.normalize();
+            checked += 1;
+            let mut b = new(&inp);
+            let got = b.direct_division(1, n);
+            b.normalize();
+            assert_eq!(got, (1 << n) | bits, "bits, case {case}: range {range:#x} code {code:#x} n {n}");
+            assert_eq!((b.range, b.code, b.ptr), (a.range, a.code, a.ptr), "state, case {case}: range {range:#x} code {code:#x} n {n}");
+        }
+        assert!(checked > 390_000);
+    }
+
+    /// On x86-64, the assembly form of the division tail must give the same values as the
+    /// portable form used on other targets.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn division_tail_matches_the_portable_form() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        for _ in 0..1_000_000 {
+            let range: u32 = rng.random_range(1 << 16..=u32::MAX);
+            let code = rng.random_range(0..range);
+            let (lo, sh) = (rng.random::<u32>(), rng.random_range(6..32));
+            let (d, x, l) = (rng.random::<u64>() >> 8, rng.random::<u64>(), rng.random::<u64>() & 0xFF);
+            let hm = !0u64 << rng.random_range(0..41);
+            assert_eq!(
+                direct_tail(range, code, lo, sh, d, x, l, hm),
+                direct_tail_portable(range, code, lo, sh, d, x, l, hm),
+                "range {range:#x} code {code:#x} lo {lo:#x} sh {sh}"
+            );
+        }
+    }
+}
