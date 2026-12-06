@@ -12,6 +12,9 @@ name = "blazing_xz"
 # Pure Rust, no dependencies of its own. Used for its hardware-accelerated checksums.
 xz-native = "1.2"
 
+[dev-dependencies]
+rand = "0.9"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
