@@ -4,6 +4,7 @@ pub mod block;
 pub mod check;
 pub mod container;
 pub mod error;
+pub mod filter;
 pub mod input;
 pub mod lzma;
 pub mod scan;
