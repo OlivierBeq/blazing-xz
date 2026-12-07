@@ -7,6 +7,7 @@ pub mod error;
 pub mod filter;
 pub mod input;
 pub mod lzma;
+pub mod par;
 pub mod pipe;
 pub mod scan;
 mod winbuf;
