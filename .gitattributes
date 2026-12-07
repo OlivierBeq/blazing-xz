@@ -1,0 +1,12 @@
+# Text files use LF in the repository and on checkout, whatever the contributor's system
+# or core.autocrlf setting, so that a line-ending change never shows as a rewritten file.
+* text=auto eol=lf
+
+# Known binary types: never let Git attempt any text/line-ending conversion.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.ipynb binary
