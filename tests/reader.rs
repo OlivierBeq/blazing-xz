@@ -122,3 +122,80 @@ fn open_counts_the_compressed_bytes() {
     std::fs::remove_file(&path).unwrap();
     assert!(Reader::open(&path, opts(1)).is_err(), "a missing file fails at open");
 }
+
+#[test]
+fn dropping_a_reader_early_stops_its_threads() {
+    let data = sample(24 << 20, 3);
+    let file = xz(&data, |o| o.block_size(2 << 20));
+    for threads in [1, 4] {
+        for take in [0usize, 1, 100_000, 5 << 20] {
+            let mut r = Reader::new(std::io::Cursor::new(file.clone()), opts(threads));
+            let mut buf = vec![0u8; take];
+            r.read_exact(&mut buf).unwrap();
+            assert!(buf == data[..take]);
+            drop(r); // must return: joins the decode thread
+        }
+    }
+}
+
+#[test]
+fn bad_input_is_an_error_of_the_right_kind() {
+    use std::io::ErrorKind::*;
+    let data = sample(2 << 20, 4);
+    let kind = |file: &[u8], threads: usize| read_all(file, threads).map(|v| v.len()).map_err(|e| e.kind());
+    for threads in [1, 3] {
+        assert_eq!(kind(&[], threads), Err(UnexpectedEof), "empty file");
+        assert_eq!(kind(&[0xFD, b'7', b'z'], threads), Err(UnexpectedEof), "three bytes of magic");
+        assert_eq!(kind(b"this is not a compressed file at all", threads), Err(InvalidData), "garbage");
+
+        for check in [Check::Crc32, Check::Crc64, Check::Sha256] {
+            let good = xz(&data, |o| o.check(check).block_size(1 << 20));
+            assert_eq!(kind(&good, threads), Ok(data.len()));
+            assert_eq!(kind(&good[..good.len() / 2], threads), Err(UnexpectedEof), "{check:?}: truncated");
+            assert_eq!(kind(&good[..good.len() - 3], threads), Err(UnexpectedEof), "{check:?}: truncated footer");
+
+            // A flipped bit in a stored check value: the data decode, the check must not pass.
+            // The last block's check ends where the index begins; find it from the footer.
+            let backward = u32::from_le_bytes(good[good.len() - 8..good.len() - 4].try_into().unwrap());
+            let index_start = good.len() - 12 - (backward as usize + 1) * 4;
+            let mut bad = good.clone();
+            bad[index_start - 1] ^= 0x40;
+            assert_eq!(kind(&bad, threads), Err(InvalidData), "{check:?}: wrong stored check");
+
+            // A flipped bit in the payload.
+            let mut bad = good.clone();
+            bad[good.len() / 3] ^= 0x04;
+            assert_eq!(kind(&bad, threads), Err(InvalidData), "{check:?}: flipped payload bit");
+        }
+
+        // A dictionary over the limit.
+        let big = xz(&data[..1000], |mut o| {
+            o.lzma.dict_size = 256 << 20;
+            o
+        });
+        let mut out = Vec::new();
+        let limited = ReaderOptions { threads, memlimit_bytes: 64 << 20, ..ReaderOptions::default() };
+        let err = Reader::new(std::io::Cursor::new(big), limited).read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), OutOfMemory);
+    }
+}
+
+#[test]
+fn an_error_comes_after_the_bytes_before_it() {
+    // Three blocks, the last one damaged: the first two arrive intact, then the error, and
+    // after the error `read` reports the end.
+    let data = sample(3 << 20, 5);
+    let good = xz(&data, |o| o.block_size(1 << 20));
+    let mut bad = good.clone();
+    let at = good.len() * 5 / 6;
+    bad[at] ^= 0x10;
+    for threads in [1, 4] {
+        let mut r = Reader::new(std::io::Cursor::new(bad.clone()), opts(threads));
+        let mut got = Vec::new();
+        let err = r.read_to_end(&mut got).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(got.len() >= 2 << 20, "{threads} threads: only {} bytes before the error", got.len());
+        assert!(got == data[..got.len()], "{threads} threads: bytes before the error differ");
+        assert_eq!(r.read(&mut [0u8; 16]).unwrap(), 0);
+    }
+}
