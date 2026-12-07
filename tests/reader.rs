@@ -199,3 +199,73 @@ fn an_error_comes_after_the_bytes_before_it() {
         assert_eq!(r.read(&mut [0u8; 16]).unwrap(), 0);
     }
 }
+
+#[test]
+fn filtered_files_decode_like_plain_ones() {
+    use xz_native::{BcjKind, Filter};
+    // Machine code, so that the x86 filter has something to convert, then numeric text.
+    let mut data = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    data.truncate(3 << 20);
+    data.extend_from_slice(&sample(3 << 20, 6));
+    let x86 = || Filter::bcj_with_start_offset(BcjKind::X86, 0).unwrap();
+    let arm64 = || Filter::bcj_with_start_offset(BcjKind::Arm64, 0x1000).unwrap();
+    let chains: [(&str, Vec<Filter>); 5] = [
+        ("delta 1", vec![Filter::delta(1).unwrap()]),
+        ("delta 200", vec![Filter::delta(200).unwrap()]),
+        ("x86", vec![x86()]),
+        ("x86 then delta", vec![x86(), Filter::delta(4).unwrap()]),
+        ("delta, arm64, x86", vec![Filter::delta(2).unwrap(), arm64(), x86()]),
+    ];
+    for (name, chain) in &chains {
+        for (check, block_size, enc_threads) in
+            [(Check::Crc64, 0u64, 1usize), (Check::Sha256, 1 << 20, 1), (Check::Crc32, 900_000, 3), (Check::None, 0, 1)]
+        {
+            let file = xz(&data, |o| o.filters(chain.clone()).check(check).block_size(block_size).threads(enc_threads));
+            assert!(xz_native::decompress(&file).unwrap() == data, "{name}: xz-native disagrees with the input");
+            for threads in [1, 4] {
+                let got = read_all(&file, threads).unwrap();
+                assert!(got == data, "{name}, {check:?}, blocks of {block_size}, {threads} threads");
+            }
+            // The check is of the filtered output: a wrong stored value must be noticed.
+            if check != Check::None {
+                let backward = u32::from_le_bytes(file[file.len() - 8..file.len() - 4].try_into().unwrap());
+                let index_start = file.len() - 12 - (backward as usize + 1) * 4;
+                let mut bad = file.clone();
+                bad[index_start - 1] ^= 1;
+                for threads in [1, 4] {
+                    let err = read_all(&bad, threads).unwrap_err();
+                    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{name}, {check:?}, {threads} threads");
+                }
+            }
+        }
+    }
+    // The slice and file entry points go through the same pipeline.
+    let file = xz(&data, |o| o.filters(vec![x86(), Filter::delta(1).unwrap()]));
+    let mut out = Vec::new();
+    blazing_xz::decompress_slice(&file, &mut out, blazing_xz::Options::default()).unwrap();
+    assert!(out == data);
+}
+
+#[test]
+fn legacy_formats_are_detected_and_decoded() {
+    use blazing_xz::reader::{detect_format, Format};
+    let data = sample(5 << 20, 8);
+    // `.lzma` from the xz-native encoder.
+    let mut lzma = Vec::new();
+    {
+        use std::io::Write;
+        let mut w = xz_native::LzmaWriter::new(&mut lzma, 3).unwrap();
+        w.write_all(&data).unwrap();
+        w.finish().unwrap();
+    }
+    assert_eq!(detect_format(&lzma), Some(Format::Lzma));
+    assert_eq!(detect_format(&xz(&data[..10], |o| o)), Some(Format::Xz));
+    assert_eq!(detect_format(b"LZIP\x01\x0c and more"), Some(Format::Lzip));
+    assert_eq!(detect_format(b"plain text, not compressed"), None);
+    for threads in [1, 4] {
+        assert!(read_all(&lzma, threads).unwrap() == data, ".lzma, {threads} threads");
+        let err = read_all(&lzma[..lzma.len() / 2], threads).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof, "truncated .lzma");
+    }
+    assert!(xz_native::decompress_auto(&lzma).unwrap() == data);
+}
