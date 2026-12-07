@@ -152,3 +152,44 @@ fn single_chain_files_decode_as_one_task() {
     let (out, st) = par(&xz_native::compress(b"", 6).unwrap(), opts(4)).expect("empty");
     assert!(out.is_empty() && st.tasks == 0 && st.streams == 1);
 }
+
+#[test]
+fn damage_is_an_error_never_wrong_output() {
+    let p = parts(11);
+    let want: Vec<u8> = p.concat();
+    let refs: Vec<&[u8]> = p.iter().map(|x| &x[..]).collect();
+    let xz = stream(&[refs[..5].to_vec(), refs[5..].to_vec()], 1);
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut errors = 0;
+    for case in 0..60 {
+        let mut bad = xz.clone();
+        if case % 10 == 9 {
+            bad.truncate(rng.random_range(0..xz.len()));
+        } else {
+            let at = rng.random_range(0..xz.len());
+            bad[at] ^= 1 << rng.random_range(0..8);
+        }
+        let queue_bytes = if case % 2 == 0 { 1 } else { ParOptions::default().queue_bytes };
+        match par(&bad, ParOptions { queue_bytes, ..opts(1 + case % 4) }) {
+            Err(_) => errors += 1,
+            Ok((out, _)) => assert!(out == want, "case {case}: damaged input gave different output without an error"),
+        }
+    }
+    assert!(errors >= 55, "only {errors} of 60 damaged inputs were rejected");
+}
+
+#[test]
+fn a_failing_consumer_stops_the_decode() {
+    let p = parts(2);
+    let refs: Vec<&[u8]> = p.iter().map(|x| &x[..]).collect();
+    let xz = stream(&[refs], 1);
+    let mut seen = 0usize;
+    let res = decompress_parallel(std::io::Cursor::new(&xz[..]), opts(4), &mut |b| {
+        seen += b.len();
+        if seen > 100_000 {
+            return Err(std::io::Error::other("stop"));
+        }
+        Ok(())
+    });
+    assert!(matches!(res, Err(blazing_xz::Error::Io(_))));
+}
