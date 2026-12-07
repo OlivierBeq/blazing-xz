@@ -517,3 +517,137 @@ fn wrong_lzip_trailer() {
         assert_eq!(oracle(&two), Err(Class::Bad));
     }
 }
+
+/// Every prefix of a file is either an error of the same kind as the oracle's, or (for a
+/// cut between lzip members) the same output.
+#[test]
+fn truncation_at_many_offsets() {
+    let mut rng = StdRng::seed_from_u64(53);
+    let small = float_csv(&mut rng, 60, 8);
+    let o = preset(6);
+    let mut members = lz_member(&small, &o, 1, 23);
+    members.extend_from_slice(&lz_member(b"second", &o, 0, 12));
+    members.extend_from_slice(&lz_member(&small[..500], &o, 1, 16));
+    let files = [alone(&small, &o), alone_sized(&small, &o, small.len() as u64, true), alone_sized(&small, &o, small.len() as u64, false), members];
+    for (i, f) in files.iter().enumerate() {
+        let kind = kind_of(f);
+        for cut in 0..f.len() {
+            let want = oracle(&f[..cut]);
+            if kind == Legacy::Alone || cut == 0 {
+                assert_eq!(want, Err(Class::Truncated), "file {i} cut at {cut}: oracle");
+            }
+            let got = if cut % 16 == 0 { ours_all(&f[..cut], kind) } else { ours(&f[..cut], kind) };
+            assert!(got == want, "file {i} cut at {cut} of {}: {:?}, oracle {:?}", f.len(), got.map(|v| v.len()), want.map(|v| v.len()));
+        }
+    }
+    // Larger files, so that the cut falls in any piece of input.
+    let mut big = float_csv(&mut rng, scaled(4000), 40);
+    big.extend_from_slice(&random(&mut rng, scaled(200_000)));
+    big.extend_from_slice(&far(&mut rng, scaled(2 << 20), 1 << 20));
+    let n = big.len() as u64;
+    for f in [alone(&big, &o), alone_sized(&big, &o, n, false), lz(&big, &o), lz(&big, &preset(1))] {
+        let kind = kind_of(&f);
+        let mut cuts: Vec<usize> = (0..120).map(|_| rng.random_range(0..f.len())).collect();
+        cuts.extend(f.len() - 80..f.len());
+        cuts.extend(0..40);
+        for cut in cuts {
+            assert_eq!(oracle(&f[..cut]), Err(Class::Truncated), "cut at {cut} of {}: oracle", f.len());
+            let got = if cut % 8 == 0 { ours_all(&f[..cut], kind) } else { ours(&f[..cut], kind) };
+            assert_eq!(got.map(|v| v.len()), Err(Class::Truncated), "cut at {cut} of {}", f.len());
+        }
+    }
+}
+
+/// A flipped bit is an error or, in `.lz`, at most the right output (a few header bits do
+/// not matter). `.lzma` has no check, so there the requirement is the oracle's verdict:
+/// the same error class, or the same (possibly wrong) output. Never a panic.
+#[test]
+fn bit_flips() {
+    let mut rng = StdRng::seed_from_u64(59);
+    let mut data = float_csv(&mut rng, scaled(1500), 30);
+    data.extend_from_slice(&far(&mut rng, scaled(600_000), 200_000));
+    data.extend_from_slice(&random(&mut rng, 5000));
+    let n = data.len() as u64;
+    let files = [
+        lz(&data, &preset(6)),
+        lz_member(&data, &preset(1).dict_size(1 << 18), 0, 18),
+        alone(&data, &preset(6)),
+        alone_sized(&data, &preset(4), n, true),
+        alone_sized(&data, &preset(6).lc(0).lp(2).pb(1), n, false),
+        alone(&data, &preset(0).lc(4).pb(0)),
+    ];
+    let (mut errors, mut same, mut silent) = (0, 0, 0);
+    for (i, f) in files.iter().enumerate() {
+        let kind = kind_of(f);
+        // Every bit of the header and of the end, and random bits in between.
+        let mut bits: Vec<usize> = (0..13 * 8).chain((f.len() - 24) * 8..f.len() * 8).collect();
+        bits.extend((0..if DEBUG { 150 } else { 500 }).map(|_| rng.random_range(0..f.len() * 8)));
+        bits.extend((0..100).map(|_| rng.random_range(13 * 8..600 * 8)));
+        for bit in bits {
+            let mut bad = f.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            let got = ours(&bad, kind);
+            if bit % 16 == 0 {
+                // Also when the input comes in small pieces.
+                let dripped = run(&mut Drip { data: &bad, k: 1 }, kind, u64::MAX).map_err(|e| class(&e));
+                assert!(dripped == got, "file {i} bit {bit}: input paths disagree");
+            }
+            match &got {
+                Err(_) => errors += 1,
+                Ok(out) if *out == data => same += 1,
+                Ok(_) => {
+                    assert!(kind == Legacy::Alone, "file {i} bit {bit}: wrong output from .lz without an error");
+                    silent += 1;
+                }
+            }
+            if detect(&bad) != Some(kind) {
+                // Not a header the auto decoder takes for this format: nothing to compare.
+                continue;
+            }
+            let want = oracle(&bad);
+            assert!(got == want, "file {i} bit {bit}: {:?}, oracle {:?}", got.map(|v| v.len()), want.map(|v| v.len()));
+        }
+    }
+    assert!(errors > 1000, "{errors} errors, {same} unchanged, {silent} wrong outputs (in .lzma)");
+}
+
+#[test]
+fn memory_limit() {
+    let data = text(100_000);
+    let limit_of = |f: &[u8], kind, limit| run(&mut SliceSrc(f), kind, limit);
+    // A 64 MiB dictionary needs 128 MiB: the dictionary and as much room again.
+    let f = alone(&data, &preset(9));
+    match limit_of(&f, Legacy::Alone, 100 << 20) {
+        Err(Error::MemLimit { needed, limit }) => assert_eq!((needed, limit), (128 << 20, 100 << 20)),
+        r => panic!("{:?}", r.map(|v| v.len())),
+    }
+    assert!(limit_of(&f, Legacy::Alone, 128 << 20).unwrap() == data);
+    // With the size in the header, no more than the size is needed.
+    let f = alone_sized(&data, &preset(9), data.len() as u64, false);
+    assert!(limit_of(&f, Legacy::Alone, 2 << 20).unwrap() == data);
+    assert!(matches!(limit_of(&f, Legacy::Alone, 1 << 20), Err(Error::MemLimit { .. })));
+    assert!(matches!(limit_of(&f, Legacy::Alone, 0), Err(Error::MemLimit { .. })));
+    // The largest dictionary of each format is refused before anything is allocated.
+    let mut huge = alone(&data, &preset(0));
+    huge[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+    match limit_of(&huge, Legacy::Alone, 1 << 30) {
+        Err(Error::MemLimit { needed, limit }) => assert_eq!((needed, limit), ((1 << 32) + (64 << 20), 1 << 30)),
+        r => panic!("{:?}", r.map(|v| v.len())),
+    }
+    // Without a limit it decodes, and only what the data needs is allocated. Where pointers
+    // have 32 bits, such a dictionary does not fit in the address space and is refused.
+    if usize::BITS >= 64 {
+        assert!(limit_of(&huge, Legacy::Alone, u64::MAX).unwrap() == data);
+    } else {
+        let limit = usize::MAX as u64;
+        assert!(matches!(limit_of(&huge, Legacy::Alone, u64::MAX), Err(Error::MemLimit { limit: l, .. }) if l == limit));
+    }
+    let mut m = lz_member(&data, &preset(0), 1, 29);
+    assert!(matches!(limit_of(&m, Legacy::Lzip, 512 << 20), Err(Error::MemLimit { needed, .. }) if needed == (512 << 20) + (64 << 20)));
+    assert!(limit_of(&m, Legacy::Lzip, 576 << 20).unwrap() == data);
+    // Each member is checked: a small one passes, the large one after it does not.
+    m = lz_member(&data, &preset(0), 1, 18);
+    m.extend_from_slice(&lz_member(&data, &preset(0), 1, 25));
+    assert!(matches!(limit_of(&m, Legacy::Lzip, 8 << 20), Err(Error::MemLimit { .. })));
+    assert!(limit_of(&m, Legacy::Lzip, 64 << 20).unwrap().len() == 2 * data.len());
+}
