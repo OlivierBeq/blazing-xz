@@ -1,0 +1,432 @@
+//! Differential tests of the legacy formats (`.lzma`, `.lz`): the output, and the kind of
+//! error, must equal `xz-native`'s `AutoReader` for files made with `xz-native`'s encoder
+//! (lzip members are assembled by hand around a raw LZMA1 stream).
+//!
+//! A debug build runs the same tests on smaller data.
+
+use std::io::{BufReader, Read};
+
+use blazing_xz::lzma1::{decompress_legacy, detect, Legacy};
+use blazing_xz::pipe::{ReadSrc, SliceSrc, Src};
+use blazing_xz::Error;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use xz_native::{compress_lzma_with_options, compress_raw, LzmaOptions, RawMethod, RawOptions};
+
+/// Unoptimised builds decode (and encode) some 50 times slower.
+const DEBUG: bool = cfg!(debug_assertions);
+/// Scales a data size for the build.
+fn scaled(n: usize) -> usize {
+    if DEBUG {
+        n / 8
+    } else {
+        n
+    }
+}
+
+/// How a decode failed, in terms both decoders have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Truncated,
+    Bad,
+    MemLimit,
+}
+
+fn class(e: &Error) -> Class {
+    match e {
+        Error::Truncated => Class::Truncated,
+        Error::MemLimit { .. } => Class::MemLimit,
+        Error::Corrupt(_) | Error::Unsupported(_) => Class::Bad,
+        Error::Io(e) => panic!("unexpected I/O error {e}"),
+    }
+}
+
+/// A source that hands out as little as it may: `max(n, k)` bytes per `fill(n)`.
+struct Drip<'a> {
+    data: &'a [u8],
+    k: usize,
+}
+
+impl Src for Drip<'_> {
+    fn fill(&mut self, n: usize) -> blazing_xz::Result<&[u8]> {
+        Ok(&self.data[..self.data.len().min(n.max(self.k))])
+    }
+    fn consume(&mut self, n: usize) {
+        self.data = &self.data[n..];
+    }
+}
+
+/// A reader that returns between 1 and `max` bytes per call.
+struct Stutter<'a> {
+    data: &'a [u8],
+    max: usize,
+    seed: u32,
+}
+
+impl Read for Stutter<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let n = (1 + (self.seed >> 8) as usize % self.max).min(buf.len()).min(self.data.len());
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
+
+fn run<S: Src>(src: &mut S, kind: Legacy, memlimit: u64) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    let n = decompress_legacy(src, kind, memlimit, &mut |piece| {
+        assert!(!piece.is_empty() && piece.len() <= 1 << 20, "piece of {} bytes", piece.len());
+        out.extend_from_slice(piece);
+        Ok(())
+    })?;
+    assert_eq!(n, out.len() as u64, "returned size");
+    Ok(out)
+}
+
+/// Our decoder on a slice.
+fn ours(input: &[u8], kind: Legacy) -> Result<Vec<u8>, Class> {
+    run(&mut SliceSrc(input), kind, u64::MAX).map_err(|e| class(&e))
+}
+
+/// Our decoder through every input path, which must all agree: the slice in place, a source
+/// that gives the fewest bytes allowed, one that gives a little more, and `ReadSrc` over a
+/// reader that returns a few bytes at a time.
+fn ours_all(input: &[u8], kind: Legacy) -> Result<Vec<u8>, Class> {
+    let want = ours(input, kind);
+    for k in [1, 4161, 5000] {
+        let got = run(&mut Drip { data: input, k }, kind, u64::MAX).map_err(|e| class(&e));
+        assert!(got == want, "drip {k}: {:?} against {:?} from the slice", got.as_ref().map(Vec::len), want.as_ref().map(Vec::len));
+    }
+    for max in [1, 700, 70_000] {
+        if max == 1 && input.len() > 300_000 {
+            continue;
+        }
+        let mut src = ReadSrc::new(Stutter { data: input, max, seed: 5 }, 1);
+        let got = run(&mut src, kind, u64::MAX).map_err(|e| class(&e));
+        assert!(got == want, "reader {max}: {:?} against {:?} from the slice", got.as_ref().map(Vec::len), want.as_ref().map(Vec::len));
+    }
+    want
+}
+
+/// `xz-native`'s `AutoReader` (which detects the format) over a small `BufReader`.
+fn oracle(input: &[u8]) -> Result<Vec<u8>, Class> {
+    let mut out = Vec::new();
+    let mut r = xz_native::AutoReader::new(BufReader::with_capacity(3001, input));
+    match r.read_to_end(&mut out) {
+        Ok(_) => Ok(out),
+        Err(e) => Err(match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => Class::Truncated,
+            std::io::ErrorKind::OutOfMemory => Class::MemLimit,
+            _ => Class::Bad,
+        }),
+    }
+}
+
+fn kind_of(input: &[u8]) -> Legacy {
+    if input.starts_with(b"LZIP") {
+        Legacy::Lzip
+    } else {
+        Legacy::Alone
+    }
+}
+
+/// Both decoders must give `data`, ours through every input path.
+fn assert_decodes(input: &[u8], data: &[u8], what: &str) {
+    let kind = kind_of(input);
+    assert_eq!(detect(input), Some(kind), "{what}: detect");
+    assert!(oracle(input).as_ref().map(|v| &v[..]) == Ok(data), "{what}: oracle");
+    assert!(ours_all(input, kind).as_ref().map(|v| &v[..]) == Ok(data), "{what}: output differs");
+}
+
+fn check_stream<S: Src>(src: &mut S, kind: Legacy, data: &[u8], what: &str, path: &str) {
+    let mut at = 0usize;
+    let n = decompress_legacy(src, kind, u64::MAX, &mut |piece| {
+        assert!(piece.len() <= 1 << 20);
+        assert!(data.get(at..at + piece.len()) == Some(piece), "{what}, {path}: output differs in the piece at {at}");
+        at += piece.len();
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{what}, {path}: {e}"));
+    assert_eq!((n, at), (data.len() as u64, data.len()), "{what}, {path}: size");
+}
+
+/// As [`assert_decodes`] for large data: nothing is collected, each piece is compared as it
+/// comes, from the slice and from a reader.
+fn assert_decodes_streaming(input: &[u8], data: &[u8], what: &str) {
+    let kind = kind_of(input);
+    check_stream(&mut SliceSrc(input), kind, data, what, "slice");
+    check_stream(&mut ReadSrc::new(Stutter { data: input, max: 200_000, seed: 9 }, 1), kind, data, what, "reader");
+    let mut r = xz_native::AutoReader::new(BufReader::with_capacity(1 << 20, input));
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at = 0;
+    loop {
+        let n = r.read(&mut buf).expect("oracle");
+        if n == 0 {
+            break;
+        }
+        assert!(data[at..at + n] == buf[..n], "{what}: oracle differs at {at}");
+        at += n;
+    }
+    assert_eq!(at, data.len(), "{what}: oracle size");
+}
+
+/// `.lzma` with an unknown size and the end marker, as `xz --format=lzma` writes it.
+fn alone(data: &[u8], opts: &LzmaOptions) -> Vec<u8> {
+    compress_lzma_with_options(data, opts).expect("encode .lzma")
+}
+
+/// `.lzma` with the size in its header, with or without an end marker after the data.
+fn alone_sized(data: &[u8], opts: &LzmaOptions, size: u64, marker: bool) -> Vec<u8> {
+    if marker {
+        let mut v = alone(data, opts);
+        v[5..13].copy_from_slice(&size.to_le_bytes());
+        return v;
+    }
+    let raw = RawOptions::preset(RawMethod::lzma1_ext(None, false), 0).unwrap().lzma(*opts);
+    let mut v = opts.lzma1_properties().unwrap().to_vec();
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(&compress_raw(data, &raw).expect("encode raw LZMA1"));
+    v
+}
+
+/// The lzip code of the smallest power of two that holds `dict`.
+fn dict_code(dict: u32) -> u8 {
+    dict.next_power_of_two().trailing_zeros().max(12) as u8
+}
+
+/// One lzip member around a raw LZMA1 stream with an end marker.
+fn lz_member(data: &[u8], opts: &LzmaOptions, version: u8, code: u8) -> Vec<u8> {
+    assert_eq!((opts.lc, opts.lp, opts.pb), (3, 0, 2));
+    let raw = RawOptions::preset(RawMethod::Lzma1, 0).unwrap().lzma(*opts);
+    let mut v = b"LZIP".to_vec();
+    v.extend_from_slice(&[version, code]);
+    v.extend_from_slice(&compress_raw(data, &raw).expect("encode raw LZMA1"));
+    v.extend_from_slice(&xz_native::crc32(data, 0).to_le_bytes());
+    v.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    if version != 0 {
+        let size = v.len() as u64 + 8;
+        v.extend_from_slice(&size.to_le_bytes());
+    }
+    v
+}
+
+fn lz(data: &[u8], opts: &LzmaOptions) -> Vec<u8> {
+    lz_member(data, opts, 1, dict_code(opts.dict_size))
+}
+
+fn preset(p: u32) -> LzmaOptions {
+    LzmaOptions::preset(p).unwrap()
+}
+
+fn float_csv(rng: &mut StdRng, rows: usize, cols: usize) -> Vec<u8> {
+    let mut base: Vec<f64> = (0..cols).map(|_| rng.random_range(-100.0..100.0)).collect();
+    let mut s = String::new();
+    for r in 0..rows {
+        s.push_str(&format!("s{}", r % 50));
+        for v in base.iter_mut() {
+            *v += rng.random_range(-0.5..0.5);
+            s.push_str(&format!(",{v:.4}"));
+        }
+        s.push('\n');
+    }
+    s.into_bytes()
+}
+
+fn random(rng: &mut StdRng, n: usize) -> Vec<u8> {
+    let mut v = vec![0u8; n];
+    rng.fill(&mut v[..]);
+    v
+}
+
+fn text(n: usize) -> Vec<u8> {
+    (0..n).map(|i| b"the quick brown fox jumps "[(i * 7 + i / 13) % 26]).collect()
+}
+
+/// Random data in which most bytes are copies from up to `max_back` bytes back, so that a
+/// decoder needs its whole dictionary.
+fn far(rng: &mut StdRng, len: usize, max_back: usize) -> Vec<u8> {
+    let mut data = random(rng, 3000.min(len));
+    while data.len() < len {
+        if rng.random_range(0..8) == 0 {
+            for _ in 0..rng.random_range(1..40) {
+                data.push(rng.random());
+            }
+        }
+        let back = match rng.random_range(0..4) {
+            0 => rng.random_range(1..300),
+            1 => max_back - rng.random_range(0..max_back / 64 + 1),
+            _ => rng.random_range(1..=max_back),
+        }
+        .min(data.len());
+        let longest = if rng.random_range(0..10) == 0 { 5000 } else { 400 };
+        let n = rng.random_range(2..longest);
+        let from = data.len() - back;
+        if back >= n {
+            data.extend_from_within(from..from + n);
+        } else {
+            for k in 0..n {
+                data.push(data[from + k]);
+            }
+        }
+    }
+    data.truncate(len);
+    data
+}
+
+fn corpus() -> Vec<(&'static str, Vec<u8>)> {
+    let mut rng = StdRng::seed_from_u64(7);
+    let rnd = random(&mut rng, scaled(300_000));
+    let mut mixed = float_csv(&mut rng, scaled(500), 40);
+    mixed.extend_from_slice(&rnd[..rnd.len() / 3]);
+    mixed.extend_from_slice(&text(scaled(200_000)));
+    mixed.extend_from_slice(&far(&mut rng, scaled(400_000), 100_000));
+    vec![
+        ("mixed", mixed),
+        ("empty", Vec::new()),
+        ("one byte", vec![b'x']),
+        ("zeros", vec![0u8; scaled(3_000_000)]),
+        ("text", text(scaled(400_000))),
+        ("random", rnd),
+        ("float csv", float_csv(&mut rng, scaled(6000), 60)),
+    ]
+}
+
+#[test]
+fn presets_0_to_9() {
+    for (i, (name, data)) in corpus().iter().enumerate() {
+        for p in 0..=9 {
+            // The encoders of the high presets take hundreds of MiB each: two inputs do.
+            if p >= 7 && i >= 2 {
+                continue;
+            }
+            let o = preset(p);
+            let n = data.len() as u64;
+            assert_decodes(&alone(data, &o), data, &format!("{name}, preset {p}, .lzma"));
+            assert_decodes(&alone_sized(data, &o, n, true), data, &format!("{name}, preset {p}, .lzma with size and marker"));
+            assert_decodes(&alone_sized(data, &o, n, false), data, &format!("{name}, preset {p}, .lzma with size"));
+            assert_decodes(&lz(data, &o), data, &format!("{name}, preset {p}, .lz"));
+            assert_decodes(&lz_member(data, &o, 0, dict_code(o.dict_size)), data, &format!("{name}, preset {p}, .lz version 0"));
+        }
+    }
+}
+
+#[test]
+fn lc_lp_pb_variants() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut data = float_csv(&mut rng, scaled(400), 20);
+    data.extend_from_slice(&far(&mut rng, scaled(150_000), 50_000));
+    data.extend_from_slice(&text(scaled(40_000)));
+    for lc in 0..=4 {
+        for lp in 0..=4 - lc {
+            for pb in 0..=4 {
+                let o = preset(if (lc + pb) % 2 == 0 { 1 } else { 5 }).lc(lc).lp(lp).pb(pb).dict_size(1 << 16);
+                let what = format!("lc {lc} lp {lp} pb {pb}");
+                assert_decodes(&alone(&data, &o), &data, &what);
+                assert_decodes(&alone_sized(&data, &o, data.len() as u64, false), &data, &what);
+            }
+        }
+    }
+}
+
+/// The rules for a size in the header: the stream may end there, or have an end marker
+/// right there; a marker earlier, or data that goes on, is an error.
+#[test]
+fn known_size_rules() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let data = float_csv(&mut rng, 300, 12);
+    let n = data.len() as u64;
+    let o = preset(6);
+    for marker in [true, false] {
+        for (size, want) in [
+            (n, Ok(&data[..])),
+            (n - 1, Err(Class::Bad)),
+            (n / 2, Err(Class::Bad)),
+            (0, Err(Class::Bad)),
+            (n + 1, Err(if marker { Class::Bad } else { Class::Truncated })),
+            (1 << 37, Err(if marker { Class::Bad } else { Class::Truncated })),
+        ] {
+            let f = alone_sized(&data, &o, size, marker);
+            let what = format!("size {size} of {n}, marker {marker}");
+            assert_eq!(oracle(&f).as_ref().map(|v| &v[..]).map_err(|e| *e), want, "{what}: oracle");
+            assert_eq!(ours_all(&f, Legacy::Alone).as_ref().map(|v| &v[..]).map_err(|e| *e), want, "{what}");
+        }
+    }
+    // No data at all, with and without a marker, and with a size that is not there.
+    for (size, marker, want) in [(0, true, Ok(&[][..])), (0, false, Ok(&[][..])), (3, false, Err(Class::Truncated)), (3, true, Err(Class::Bad))] {
+        let f = alone_sized(&[], &o, size, marker);
+        assert_eq!(oracle(&f).as_ref().map(|v| &v[..]).map_err(|e| *e), want, "empty, size {size}, marker {marker}: oracle");
+        assert_eq!(ours_all(&f, Legacy::Alone).as_ref().map(|v| &v[..]).map_err(|e| *e), want, "empty, size {size}, marker {marker}");
+    }
+    // A match that runs past the size: the size is cut inside a run of equal bytes.
+    let zeros = vec![0u8; 5000];
+    for marker in [true, false] {
+        for size in [1u64, 2, 300, 4999] {
+            let f = alone_sized(&zeros, &o, size, marker);
+            let want = oracle(&f);
+            assert!(want.is_err(), "size {size} of 5000 zeros: oracle");
+            assert_eq!(ours_all(&f, Legacy::Alone), want, "size {size} of 5000 zeros, marker {marker}");
+        }
+    }
+    // Bytes after the end are an error, whatever they are.
+    for tail in [&b"\0"[..], b"x", b"LZIP", &[0; 5000]] {
+        for f in [alone(&data, &o), alone_sized(&data, &o, n, true), alone_sized(&data, &o, n, false)] {
+            let mut f = f;
+            f.extend_from_slice(tail);
+            assert_eq!(oracle(&f), Err(Class::Bad), "trailing {} bytes: oracle", tail.len());
+            assert_eq!(ours_all(&f, Legacy::Alone), Err(Class::Bad), "trailing {} bytes", tail.len());
+        }
+    }
+}
+
+/// Dictionaries from 4 KiB to 64 MiB, with data whose matches reach the whole dictionary
+/// and that is long enough for the window to slide several times.
+#[test]
+fn dictionary_sizes_slide_the_window() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let sizes: &[(u32, usize)] = if DEBUG {
+        &[(1 << 12, 3 << 20), (1 << 16, 3 << 20), (1 << 20, 7 << 20)]
+    } else {
+        &[(1 << 12, 6 << 20), (1 << 16, 6 << 20), (3 << 18, 8 << 20), (1 << 20, 10 << 20), (1 << 24, 100 << 20), (1 << 26, 330 << 20)]
+    };
+    for &(dict, len) in sizes {
+        let data = far(&mut rng, len, dict as usize);
+        let o = preset(1).dict_size(dict);
+        assert_decodes_streaming(&alone(&data, &o), &data, &format!("dictionary {dict}, .lzma"));
+        if dict <= 1 << 24 {
+            assert_decodes_streaming(&alone_sized(&data, &o, len as u64, false), &data, &format!("dictionary {dict}, .lzma with size"));
+            assert_decodes_streaming(&lz(&data, &o), &data, &format!("dictionary {dict}, .lz"));
+        }
+    }
+    // An lzip dictionary size that is not a power of two: 2^16 less 3/16 of it.
+    let dict = (1 << 16) - (3 << 12);
+    let data = far(&mut rng, scaled(4 << 20), dict as usize);
+    let m = lz_member(&data, &preset(2).dict_size(dict), 1, (3 << 5) | 16);
+    assert_decodes_streaming(&m, &data, "lzip dictionary 53248");
+    // The same data needs every byte of that dictionary: one step less (2^16 less 4/16) fails.
+    let mut small = m.clone();
+    small[5] = (4 << 5) | 16;
+    assert_eq!(oracle(&small), Err(Class::Bad));
+    assert_eq!(ours(&small, Legacy::Lzip), Err(Class::Bad));
+}
+
+/// Nothing, one byte, long runs (matches of the longest length, cut by the end of every
+/// output piece and by the end of the window) and data that does not compress.
+#[test]
+fn tiny_repetitive_and_incompressible() {
+    let mut rng = StdRng::seed_from_u64(41);
+    let mut cases: Vec<(String, Vec<u8>)> = vec![("empty".into(), Vec::new()), ("one byte".into(), vec![0xA5]), ("two bytes".into(), vec![1, 1])];
+    for period in [1usize, 2, 3, 7, 272, 273, 274, 4096, 65_537] {
+        let unit = random(&mut rng, period);
+        let n = scaled(5 << 20) + period;
+        cases.push((format!("period {period}"), unit.iter().cycle().take(n).copied().collect()));
+    }
+    cases.push(("random".into(), random(&mut rng, scaled(5 << 20) + 17)));
+    for (name, data) in &cases {
+        for o in [preset(0), preset(6).dict_size(1 << 12), preset(6)] {
+            assert_decodes(&alone(data, &o), data, &format!("{name}, .lzma"));
+            assert_decodes(&alone_sized(data, &o, data.len() as u64, false), data, &format!("{name}, .lzma with size"));
+            assert_decodes(&lz(data, &o), data, &format!("{name}, .lz"));
+        }
+    }
+}
