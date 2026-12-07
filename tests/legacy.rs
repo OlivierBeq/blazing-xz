@@ -430,3 +430,90 @@ fn tiny_repetitive_and_incompressible() {
         }
     }
 }
+
+#[test]
+fn lzip_members_and_what_follows_them() {
+    let mut rng = StdRng::seed_from_u64(43);
+    let a = float_csv(&mut rng, 200, 10);
+    let b = text(70_000);
+    let c = far(&mut rng, scaled(3 << 20), 1 << 20);
+    let mut file = lz_member(&a, &preset(6), 1, 23);
+    file.extend_from_slice(&lz_member(&b, &preset(0).dict_size(4096), 0, 12));
+    file.extend_from_slice(&lz_member(&[], &preset(3), 1, 12));
+    file.extend_from_slice(&lz_member(&c, &preset(4).dict_size(1 << 20), 1, 20));
+    file.extend_from_slice(&lz_member(&a, &preset(9), 0, 26));
+    let all = [&a[..], &b, &c, &a].concat();
+    assert_decodes(&file, &all, "five members");
+
+    // After the last member: the end, or the end inside a magic. Anything else is an error,
+    // and a whole magic starts a member.
+    for (tail, want) in [
+        (&b"L"[..], Ok(())),
+        (b"LZ", Ok(())),
+        (b"LZI", Ok(())),
+        (b"LZIP", Err(Class::Truncated)),
+        (b"LZIP\x01", Err(Class::Truncated)),
+        (b"LZIP\x01\x0C\0", Err(Class::Truncated)),
+        (b"LZIP\x02\x0C\0\0\0\0\0", Err(Class::Bad)),
+        (b"LZIP\x01\x0B\0\0\0\0\0", Err(Class::Bad)),
+        (b"x", Err(Class::Bad)),
+        (b"\0", Err(Class::Bad)),
+        (b"LZx", Err(Class::Bad)),
+        (b"LZIx", Err(Class::Bad)),
+        (b"\0\0\0\0\0\0\0\0", Err(Class::Bad)),
+        (b"\xFD7zXZ\0", Err(Class::Bad)),
+    ] {
+        let mut f = file.clone();
+        f.extend_from_slice(tail);
+        let want = want.map(|()| all.clone());
+        assert!(oracle(&f) == want, "tail {tail:?}: oracle");
+        assert!(ours_all(&f, Legacy::Lzip) == want, "tail {tail:?}");
+    }
+
+    // Headers.
+    let m = lz_member(&a, &preset(6), 1, 23);
+    for (at, byte, ok) in [(0, b'M', false), (3, b'p', false), (4, 2, false), (4, 255, false), (5, 0x0B, false), (5, 0x2C, false), (5, 0x1E, false), (5, 0x17, true), (5, 0x18, true), (5, 0xF8, true)] {
+        let mut f = m.clone();
+        f[at] = byte;
+        let want = if ok { Ok(a.clone()) } else { Err(Class::Bad) };
+        assert!(oracle(&f) == want, "byte {at} = {byte:#x}: oracle {:?}", oracle(&f).map(|v| v.len()));
+        assert!(ours_all(&f, Legacy::Lzip) == want, "byte {at} = {byte:#x}");
+    }
+    assert_eq!(ours(b"", Legacy::Lzip), Err(Class::Truncated));
+    assert_eq!(ours(b"LZ", Legacy::Lzip), Err(Class::Truncated));
+    assert_eq!(ours(b"junk", Legacy::Lzip), Err(Class::Bad));
+    assert_eq!(oracle(b"LZ"), Err(Class::Truncated));
+}
+
+#[test]
+fn wrong_lzip_trailer() {
+    let mut rng = StdRng::seed_from_u64(47);
+    let data = float_csv(&mut rng, 300, 10);
+    for version in [0u8, 1] {
+        let m = lz_member(&data, &preset(6), version, 23);
+        let t = m.len() - if version == 0 { 12 } else { 20 };
+        for (field, at, len) in [("CRC32", t, 4), ("data size", t + 4, 8), ("member size", t + 12, 8)] {
+            if at >= m.len() {
+                continue;
+            }
+            for k in 0..len {
+                for delta in [1u8, 0x80] {
+                    let mut f = m.clone();
+                    f[at + k] = f[at + k].wrapping_add(delta);
+                    assert_eq!(oracle(&f), Err(Class::Bad), "version {version}, {field} byte {k}: oracle");
+                    let e = run(&mut SliceSrc(&f), Legacy::Lzip, u64::MAX).expect_err("wrong trailer accepted");
+                    assert!(matches!(e, Error::Corrupt(msg) if msg.contains(field)), "version {version}, {field} byte {k}: {e}");
+                    assert_eq!(ours_all(&f, Legacy::Lzip), Err(Class::Bad));
+                }
+            }
+        }
+        // A second member after a wrong first one is not reached; a wrong second one fails.
+        let mut two = m.clone();
+        two.extend_from_slice(&m);
+        assert!(ours_all(&two, Legacy::Lzip) == Ok([&data[..], &data].concat()));
+        let last = two.len() - 1;
+        two[last - if version == 0 { 9 } else { 17 }] ^= 4;
+        assert_eq!(ours_all(&two, Legacy::Lzip), Err(Class::Bad));
+        assert_eq!(oracle(&two), Err(Class::Bad));
+    }
+}
