@@ -1,4 +1,4 @@
-//! Fast decompression of `.xz` data, in pure Rust.
+//! Fast decompression of `.xz`, `.lzma` and `.lz` data, in pure Rust.
 
 pub mod block;
 pub mod check;
@@ -7,6 +7,7 @@ pub mod error;
 pub mod filter;
 pub mod input;
 pub mod lzma;
+pub mod lzma1;
 pub mod par;
 pub mod pipe;
 pub mod scan;
@@ -25,15 +26,20 @@ pub struct Options {
     /// Largest window allocation allowed, in bytes; a file needing more gives
     /// [`Error::MemLimit`]. No limit by default.
     pub memlimit_bytes: u64,
+    /// Accept bytes after the last member of a `.lz` file, as the `lzip` and `xz` tools do,
+    /// instead of failing as liblzma does. Off by default: a damaged member header would
+    /// otherwise end the data without an error.
+    pub lzip_trailing_data: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { memlimit_bytes: u64::MAX }
+        Self { memlimit_bytes: u64::MAX, lzip_trailing_data: false }
     }
 }
 
 /// Decodes every stream and block of `input` into `out`, in order, on the calling thread.
+/// Legacy `.lzma` and `.lz` input is recognised from its first bytes and decoded too.
 /// Delta and BCJ filters are applied; CRC32, CRC64 and SHA-256 block checks are verified.
 /// Returns the number of bytes written.
 ///
@@ -52,13 +58,16 @@ pub fn decompress<I: ReadAt + ?Sized, W: Write>(input: &I, out: &mut W, opts: Op
     decompress_any(&mut pipe::ReadSrc::new(At(input, 0), 1 << 20), opts, &mut |b| out.write_all(b))
 }
 
-/// Decodes `.xz` from any source.
+/// `.xz`, or one of the legacy formats when the first bytes say so.
 fn decompress_any<S: pipe::Src>(
     src: &mut S,
     opts: Options,
     consumer: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
 ) -> Result<u64> {
-    pipe::decompress_src(src, opts.memlimit_bytes, consumer)
+    match lzma1::detect(src.fill(13)?) {
+        Some(kind) => lzma1::decompress_legacy_with(src, kind, opts.memlimit_bytes, opts.lzip_trailing_data, consumer),
+        None => pipe::decompress_src(src, opts.memlimit_bytes, consumer),
+    }
 }
 
 /// As [`decompress`] for input already in memory: chunks are decoded where they lie.
