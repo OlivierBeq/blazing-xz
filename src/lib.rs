@@ -1,16 +1,62 @@
 //! Fast decompression of `.xz`, `.lzma` and `.lz` data, in pure Rust.
+//!
+//! - [`Reader`]: `Read` and `BufRead` over compressed data of any of the three formats,
+//!   detected from the first bytes, with optional multi-threaded decoding of the independent
+//!   parts of an `.xz` file.
+//! - [`decompress`], [`decompress_slice`], [`decompress_file`]: the same decoders on the
+//!   calling thread, writing to any [`Write`].
+//! - [`par`]: the parallel `.xz` decoder behind [`ReaderOptions::threads`].
+//! - [`read_layout`] and [`detect_format`]: what a file holds, without decoding it.
+//!
+//! Delta and BCJ filters are applied; CRC32, CRC64 and SHA-256 checks are verified. Corrupt
+//! or truncated input gives an [`Error`], never wrong output.
+//!
+//! ```no_run
+//! use std::io::BufRead;
+//! use blazing_xz::{Reader, ReaderOptions};
+//!
+//! let reader = Reader::open("table.tsv.xz", ReaderOptions { threads: 4, ..Default::default() })?;
+//! for line in reader.lines() {
+//!     let line = line?;
+//! }
+//! # Ok::<(), std::io::Error>(())
+//! ```
+//!
+//! ```no_run
+//! use blazing_xz::{decompress_file, decompress_slice, Options};
+//!
+//! let mut out = Vec::new();
+//! decompress_slice(&std::fs::read("table.tsv.xz")?, &mut out, Options::default())?;
+//!
+//! let mut dst = std::io::BufWriter::new(std::fs::File::create("table.tsv")?);
+//! decompress_file("table.tsv.xz", &mut dst, Options::default())?;
+//! # Ok::<(), blazing_xz::Error>(())
+//! ```
 
-pub mod block;
-pub mod check;
-pub mod container;
 pub mod error;
-pub mod filter;
-pub mod input;
-pub mod lzma;
-pub mod lzma1;
 pub mod par;
+
+// Internal modules. They are public for the crate's own integration tests and benchmarks
+// only, are not part of the API, and may change in any release.
+#[doc(hidden)]
+pub mod block;
+#[doc(hidden)]
+pub mod check;
+#[doc(hidden)]
+pub mod container;
+#[doc(hidden)]
+pub mod filter;
+#[doc(hidden)]
+pub mod input;
+#[doc(hidden)]
+pub mod lzma;
+#[doc(hidden)]
+pub mod lzma1;
+#[doc(hidden)]
 pub mod pipe;
+#[doc(hidden)]
 pub mod reader;
+#[doc(hidden)]
 pub mod scan;
 mod winbuf;
 
