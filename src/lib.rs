@@ -10,6 +10,7 @@ pub mod lzma;
 pub mod lzma1;
 pub mod par;
 pub mod pipe;
+pub mod reader;
 pub mod scan;
 mod winbuf;
 
@@ -19,6 +20,7 @@ pub use crate::check::CheckKind;
 pub use crate::container::{read_layout, Block, Layout};
 pub use crate::error::{Error, Result};
 pub use crate::input::{FileInput, ReadAt};
+pub use crate::reader::{detect_format, Format, Reader, ReaderOptions};
 
 /// Settings of [`decompress`], [`decompress_slice`] and [`decompress_file`].
 #[derive(Debug, Clone, Copy)]
