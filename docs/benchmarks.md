@@ -1,0 +1,250 @@
+# Performance
+
+How fast blazing-xz decodes, against `xz-native` (a pure-Rust XZ library). All figures come from one machine, an Intel Core i9-13950HX laptop
+running Linux under WSL2, so the ratios matter more than the absolute times. How the decoder
+reached this speed is described in [strategies.md](strategies.md).
+
+- [Summary](#summary)
+- [Test files](#test-files)
+- [Method](#method)
+  - [Measuring a change to about 1%](#measuring-a-change)
+  - [Commands](#commands)
+- [One thread](#one-thread)
+  - [Against xz-native](#one-thread-against-xz-native)
+  - [All test files](#all-test-files)
+- [Several threads](#several-threads)
+  - [Files with many blocks](#files-with-many-blocks)
+  - [A block with dictionary resets](#a-block-with-dictionary-resets)
+  - [A single block without resets](#a-single-block-without-resets)
+- [Legacy formats](#legacy-formats)
+- [32-bit x86](#32-bit-x86)
+- [Where the time goes](#where-the-time-goes)
+
+<a id="summary"></a>
+
+## Summary
+
+| Comparison | Result |
+|---|---|
+| One thread, against `xz-native` | 1.15× to 1.55× faster |
+| Files with many blocks (`xz -T0`), 4 and 8 threads | as fast as `xz-native` with the same threads, or up to 8% faster |
+| One block with 285 dictionary resets, 4 / 8 / 16 threads | 3.9× / 7.1× / 10.5× the speed of one thread |
+| `.lzma` and `.lz` files, against `xz-native` | 1.02× to 1.22× faster |
+| 32-bit x86 build, against the 64-bit build | 40 to 45% slower |
+
+<a id="test-files"></a>
+
+## Test files
+
+The measurements use real-world files that are not distributed with the repository, so the
+absolute numbers cannot be reproduced exactly; the [method](#method) and tools work on any
+file. Each file is named by its kind and compressed size. Unless the table says otherwise, a
+file is one `.xz` stream holding one block, its dictionary is 64 MiB, and it never resets the
+decoder's state or dictionary.
+
+| Label | Kind | Compressed | Decompressed |
+|---|---|---:|---:|
+| `csv-388M` | CSV of random floating-point numbers; 1 MiB dictionary, almost no match farther back than 1 MiB | 388 MB | — |
+| `tsv-2M` | tab-separated text table | 2 MB | 6 MB |
+| `tsv-57M` | tab-separated text table | 57 MB | 513 MB |
+| `tsv-100M` | tab-separated text table | 100 MB | 5,595 MB |
+| `tsv-121M` | tab-separated text table | 121 MB | 6,167 MB |
+| `tsv-210M` | tab-separated table of numeric vectors | 210 MB | 563 MB |
+| `tsv-435M` | tab-separated table of numeric vectors | 435 MB | 1,494 MB |
+| `sdf-457M` | text records (SD format) | 457 MB | 2,947 MB |
+| `sdf-520M` | text records (SD format) | 520 MB | 3,420 MB |
+| `tsv-716M` | tab-separated text table | 716 MB | 46,736 MB |
+| `tsv-750M` | tab-separated text table | 750 MB | 39,043 MB |
+| `tsv-1.5G` | tab-separated numeric table | 1,549 MB | 5,509 MB |
+| `tsv-2.2G` | tab-separated numeric table | 2,179 MB | 6,556 MB |
+| `tsv-3.2G` | tab-separated numeric table | 3,167 MB | 12,588 MB |
+| `tsv-3.4G` | tab-separated numeric table, the largest file | 3,443 MB | 15,403 MB |
+| `tsv-A`, `tsv-B` | tab-separated text tables | — | — |
+| `reset-19G` | one block with 285 dictionary resets (at most 64 MiB between two resets) | — | 19,108 MB |
+
+<a id="method"></a>
+
+## Method
+
+Single runs of the same program differ by up to 10% on this machine. Two habits make the
+numbers trustworthy:
+
+- compare builds in the same run, interleaved, never against a number from another day;
+- keep the best of several decodes, which removes most of the noise.
+
+The output is counted and discarded unless stated, and every integrity check is verified.
+`xz-native` is timed through its streaming reader with a 4 MiB buffer.
+
+<a id="measuring-a-change"></a>
+
+### Measuring a change to about 1%
+
+1. Build the `track` example from each variant of the code and keep each binary under its own
+   name. `track` decodes the first part of a file several times in one process and prints the
+   best time.
+2. Run `benchmarks/compare.py` on the folder of binaries. It runs every build on every file,
+   6 decodes per process, and repeats the whole set several times in turn, keeping the best.
+3. Add an identical copy of the baseline binary. The spread between the two copies shows the
+   noise of that run: about 1% on a quiet machine, up to 4% with other jobs running. A
+   difference smaller than that spread is no difference.
+
+<a id="commands"></a>
+
+### Commands
+
+```bash
+cargo build --release --example track
+mkdir -p builds && cp target/release/examples/track builds/01-baseline
+cp builds/01-baseline builds/02-baseline-copy                           # noise control
+# change the decoder, rebuild, then:
+cp target/release/examples/track builds/03-change
+benchmarks/compare.py --builds builds/ FILE.xz:48 OTHER.xz:160          # FILE:MiB of output to decode
+```
+
+From the file on disk to the last byte (best of 3 runs). `MODE` is `stream` (`decompress`),
+`thread` (`decompress_file`, with a read-ahead thread), `reader[:THREADS]` (`Reader`),
+`native` (`xz-native`) or `auto[:THREADS]` (`xz-native`, any format, with threads):
+
+```bash
+cargo run --release --example e2e -- FILE.xz thread 3
+```
+
+The sequential decoder against `xz-native`, data in memory:
+
+```bash
+cargo run --release --example bench -- FILE.xz
+```
+
+<a id="one-thread"></a>
+
+## One thread
+
+<a id="one-thread-against-xz-native"></a>
+
+### Against xz-native
+
+Whole files on a local disk, one decoding thread, best of several interleaved runs, seconds.
+"Push" is `decompress_file`, "Reader" is `Reader` with `threads: 1`.
+
+| File | Push | Reader | `xz-native` | Push speed-up | Reader speed-up |
+|---|---:|---:|---:|---:|---:|
+| `csv-388M` | 7.29 | 7.36 | 8.37 | 1.15× | 1.14× |
+| `tsv-57M` | 1.23 | 1.28 | 1.57 | 1.28× | 1.23× |
+| `tsv-210M` | 4.38 | 4.45 | 6.81 | 1.55× | 1.53× |
+| `tsv-3.4G` | 83.9 | 86.5 | 112.6 | 1.34× | 1.30× |
+
+The gain is largest on the files whose matches reach far back (`tsv-210M`, `tsv-3.4G`) and
+smallest on `csv-388M`, which has almost no far matches (see
+[Where the time goes](#where-the-time-goes)).
+
+<a id="all-test-files"></a>
+
+### All test files
+
+Each file decoded once per column, in rotating order, after warming the page cache. The files
+are read through a slow filesystem (a Windows drive seen from WSL2), which is why reading on
+the decoding thread ("One thread") is slower than with a read-ahead thread. Single cells vary
+by several percent either way; the totals are what count. Seconds.
+
+| File | Read-ahead thread (`decompress_file`) | One thread (`decompress`) | `Reader` | `xz-native` |
+|---|---:|---:|---:|---:|
+| `tsv-2M` | 0.05 | 0.06 | 0.05 | 0.07 |
+| `tsv-57M` | 1.82 | 2.07 | 1.62 | 3.23 |
+| `tsv-100M` | 5.06 | 4.64 | 4.52 | 6.59 |
+| `tsv-121M` | 4.81 | 5.63 | 5.14 | 6.80 |
+| `tsv-210M` | 6.28 | 8.01 | 6.45 | 10.36 |
+| `tsv-435M` | 11.43 | 15.31 | 11.81 | 19.72 |
+| `sdf-457M` | 17.04 | 18.79 | 16.07 | 23.28 |
+| `sdf-520M` | 16.24 | 20.83 | 17.54 | 25.00 |
+| `tsv-716M` | 25.48 | 30.63 | 28.62 | 31.25 |
+| `tsv-750M` | 25.34 | 30.49 | 27.77 | 31.37 |
+| `tsv-1.5G` | 51.32 | 63.65 | 52.73 | 77.87 |
+| `tsv-2.2G` | 51.39 | 69.32 | 63.06 | 120.08 |
+| `tsv-3.2G` | 82.83 | 127.96 | 100.81 | 152.66 |
+| `tsv-3.4G` | 92.97 | 142.50 | 92.14 | 139.78 |
+| **Total, 14 files** | **392.1** | **539.9** | **428.3** | **648.1** |
+
+On a slow filesystem, the read-ahead thread decodes the 14 files 1.65× faster than
+`xz-native`. On a local disk, the read-ahead thread brings no measurable gain.
+
+<a id="several-threads"></a>
+
+## Several threads
+
+Parts of an `.xz` file that share no history are decoded at the same time: streams, blocks,
+and the spans between two dictionary resets. The output is identical to a sequential decode.
+
+<a id="files-with-many-blocks"></a>
+
+### Files with many blocks
+
+The contents of `tsv-57M` and `tsv-210M` compressed again with `xz -T0 -3`, which writes many
+blocks (41 for `tsv-57M`). Best of 3 interleaved runs, seconds.
+
+| File | `Reader`, 1 thread | `xz-native`, 1 thread | `Reader`, 4 threads | `xz-native`, 4 threads | `Reader`, 8 threads | `xz-native`, 8 threads |
+|---|---:|---:|---:|---:|---:|---:|
+| `tsv-57M`, many blocks | 2.035 | 2.034 | 0.553 | 0.564 | 0.330 | 0.331 |
+| `tsv-210M`, many blocks | 4.942 | 5.382 | 1.355 | 1.462 | 0.754 | 0.802 |
+
+<a id="a-block-with-dictionary-resets"></a>
+
+### A block with dictionary resets
+
+`reset-19G` is a single block with 285 dictionary resets. One decode per run, local disk, page
+cache warm. `xz-native` takes 12.07 s on one thread and does not split a block.
+
+| Decoding threads | Seconds | Speed-up |
+|---:|---:|---:|
+| 1 | 12.27 | 1.0× |
+| 2 | 5.96 | 2.1× |
+| 4 | 3.15 | 3.9× |
+| 8 | 1.72 | 7.1× |
+| 16 | 1.17 | 10.5× |
+| 32 | 0.95 to 0.99 | 12.7× |
+
+Memory use is about (threads + 3) × 64 MiB.
+
+<a id="a-single-block-without-resets"></a>
+
+### A single block without resets
+
+Most files written by plain `xz` are one block without resets: one sequential chain, which
+more threads cannot split. Through the parallel decoder they take as long as on one thread
+(`csv-388M` 8.29 s against 8.18 s, `tsv-210M` 5.58 s against 5.55 s).
+
+<a id="legacy-formats"></a>
+
+## Legacy formats
+
+The first 256 MiB of three files, recompressed as `.lz` and `.lzma` (preset 6). Best of 3
+interleaved runs, seconds.
+
+| File | `Reader` | `decompress` | `xz-native` |
+|---|---:|---:|---:|
+| `csv-388M`, `.lz` / `.lzma` | 1.890 / 1.873 | 1.866 / 1.861 | 2.117 / 2.108 |
+| `tsv-57M`, `.lz` / `.lzma` | 0.883 / 0.851 | 0.871 / 0.829 | 0.901 / 0.866 |
+| `tsv-210M`, `.lz` / `.lzma` | 2.340 / 2.338 | 2.313 / 2.311 | 2.847 / 2.838 |
+
+<a id="32-bit-x86"></a>
+
+## 32-bit x86
+
+The 32-bit build (`cargo release-linux-x86`, see
+[development.md](development.md#release-builds)) decodes 40 to 45% slower than
+the 64-bit build: it has no vector routines, no page-moving window and half as many registers.
+
+<a id="where-the-time-goes"></a>
+
+## Where the time goes
+
+- **Each modelled bit waits for the one before.** Decoding a bit takes a shift, a multiply, a
+  compare and a select, about 6 cycles, and the next bit needs the result. Anything added to
+  that chain makes the decoder slower.
+- **A well-predicted branch beats a select; a mispredicted one costs far more.** Branches pay
+  off only where the outcome is regular, such as match lengths.
+- **On large text files, memory is the largest cost.** Most matches reach 1 to 64 MiB back,
+  outside the CPU caches. In sampling profiles, 38 to 49% of the time was spent copying matches,
+  waiting for their source. The literal after a match needs the copied bytes, so the decoder
+  cannot run ahead of the wait.
+- **Files without far matches gain least.** `csv-388M` has almost no match farther back than
+  1 MiB, so it does not benefit from the memory work, and its speed-up is the smallest.
