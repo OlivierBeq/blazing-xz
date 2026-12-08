@@ -651,3 +651,63 @@ fn memory_limit() {
     assert!(matches!(limit_of(&m, Legacy::Lzip, 8 << 20), Err(Error::MemLimit { .. })));
     assert!(limit_of(&m, Legacy::Lzip, 64 << 20).unwrap().len() == 2 * data.len());
 }
+
+#[test]
+fn detection() {
+    let data = text(1000);
+    assert_eq!(detect(&alone(&data, &preset(6))), Some(Legacy::Alone));
+    assert_eq!(detect(&alone_sized(&data, &preset(0).lc(0).lp(4).pb(4), 1000, false)), Some(Legacy::Alone));
+    assert_eq!(detect(&lz(&data, &preset(6))), Some(Legacy::Lzip));
+    assert_eq!(detect(b"LZIP"), Some(Legacy::Lzip));
+    assert_eq!(detect(b"LZI"), None);
+    assert_eq!(detect(&xz_native::compress(&data, 6).unwrap()), None);
+    assert_eq!(detect(b""), None);
+    let good = alone(&data, &preset(6));
+    assert_eq!(detect(&good[..12]), None);
+    assert_eq!(detect(&good[..13]), Some(Legacy::Alone));
+    let with = |at: usize, bytes: &[u8]| {
+        let mut h = good[..13].to_vec();
+        h[at..at + bytes.len()].copy_from_slice(bytes);
+        detect(&h)
+    };
+    // Properties: at most 224, and lc + lp at most 4.
+    assert_eq!(with(0, &[4 * 45 + 4 * 9]), Some(Legacy::Alone));
+    assert_eq!(with(0, &[4 * 45 + 4]), Some(Legacy::Alone));
+    assert_eq!(with(0, &[224]), None);
+    assert_eq!(with(0, &[225]), None);
+    assert_eq!(with(0, &[9 * 4 + 1]), None);
+    assert_eq!(with(0, &[9 + 4]), None);
+    // Dictionary: 2^n, 2^n + 2^(n-1), or all ones.
+    for (dict, ok) in [(0u32, true), (1, true), (2, true), (3, true), (4096, true), (6144, true), (5000, false), (7 << 20, false), (3 << 30, true), (u32::MAX, true), (u32::MAX - 1, false)] {
+        assert_eq!(with(1, &dict.to_le_bytes()).is_some(), ok, "dictionary {dict}");
+    }
+    // Size: unknown, or below 256 GiB.
+    for (size, ok) in [(0u64, true), ((1 << 38) - 1, true), (1 << 38, false), (u64::MAX - 1, false), (u64::MAX, true)] {
+        assert_eq!(with(5, &size.to_le_bytes()).is_some(), ok, "size {size}");
+    }
+    // The oracle agrees: a header `detect` refuses is a format error, one it accepts is
+    // read past (and then the input is found to end).
+    for dict in [5000u32, 6144] {
+        let mut h = good[..13].to_vec();
+        h[1..5].copy_from_slice(&dict.to_le_bytes());
+        assert_eq!(oracle(&h), Err(if detect(&h).is_some() { Class::Truncated } else { Class::Bad }), "dictionary {dict}");
+    }
+}
+
+/// Files not made by `xz-native`: a `.lzma` file written by liblzma 5.x (through Python's
+/// `lzma` module), and an lzip member assembled from a raw LZMA1 stream of the same encoder.
+#[test]
+fn files_from_liblzma() {
+    let data = b"hello hello hello, legacy formats\n".repeat(3);
+    let stream: [u8; 38] = [
+        0, 52, 25, 73, 238, 141, 233, 79, 126, 71, 121, 154, 21, 108, 88, 100, 87, 147, 123, 146, 198, 117, 232, 171, 32, 209, 193, 211, 199, 185, 136, 73,
+        255, 255, 253, 49, 96, 0,
+    ];
+    let mut f = vec![93, 0, 0, 128, 0, 255, 255, 255, 255, 255, 255, 255, 255];
+    f.extend_from_slice(&stream);
+    assert_decodes(&f, &data, "liblzma .lzma");
+    let mut m = b"LZIP\x01\x10".to_vec();
+    m.extend_from_slice(&stream);
+    m.extend_from_slice(&[50, 147, 132, 213, 102, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0]);
+    assert_decodes(&m, &data, "liblzma stream as .lz");
+}
