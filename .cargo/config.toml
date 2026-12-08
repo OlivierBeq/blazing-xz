@@ -1,0 +1,30 @@
+# Release builds, one output folder per platform: every alias names its target, so the
+# result lands in `target/<target>/release/`, and builds made on different systems from the
+# same checkout (for example Windows and WSL) cannot overwrite each other. A plain
+# `cargo build --release` writes to `target/release/` whatever the system.
+#
+#   cargo release-linux        both Linux builds below
+#   cargo release-linux-x64    target/x86_64-unknown-linux-gnu/release/
+#   cargo release-linux-x86    target/i686-unknown-linux-musl/release/
+#   cargo release-windows-x64  target/x86_64-pc-windows-msvc/release/   (run on Windows)
+#   cargo release-windows-x86  target/i686-pc-windows-msvc/release/     (run on Windows)
+#   cargo release-macos-arm64  target/aarch64-apple-darwin/release/     (run on macOS)
+#   cargo release-macos-x64    target/x86_64-apple-darwin/release/      (run on macOS)
+#
+# A target is installed once with `rustup target add <target>`.
+
+[alias]
+release-linux = "build --release --locked --target x86_64-unknown-linux-gnu --target i686-unknown-linux-musl"
+release-linux-x64 = "build --release --locked --target x86_64-unknown-linux-gnu"
+release-linux-x86 = "build --release --locked --target i686-unknown-linux-musl"
+release-windows-x64 = "build --release --locked --target x86_64-pc-windows-msvc"
+release-windows-x86 = "build --release --locked --target i686-pc-windows-msvc"
+release-macos-arm64 = "build --release --locked --target aarch64-apple-darwin"
+release-macos-x64 = "build --release --locked --target x86_64-apple-darwin"
+
+# 32-bit Linux is built against musl and linked statically with the linker that ships with
+# Rust: it needs no 32-bit C toolchain on the build machine, and the programs run on any
+# x86 Linux, 32-bit or 64-bit, whatever its C library.
+[target.i686-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes"]
