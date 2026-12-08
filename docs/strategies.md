@@ -19,6 +19,19 @@ worked and what did not. The test files are described in
   - [Several cores](#worked-several-cores)
   - [Formats, checks and filters](#worked-formats)
   - [Build settings](#worked-build)
+- [Part 2: What did not work](#what-did-not-work)
+  - [Range coder and bit trees](#failed-range-coder)
+  - [Literals](#failed-literals)
+  - [Direct distance bits](#failed-direct-bits)
+  - [Matches, prefetching and the window](#failed-matches)
+  - [Guessing the bytes after a far match](#failed-context-bytes)
+  - [Branches and loop variants](#failed-branches)
+  - [Input, output and checks](#failed-input-output)
+  - [Build settings](#failed-build)
+  - [Helper threads around one decode](#failed-helper-threads)
+  - [Several cores on one chain of chunks](#failed-one-chain)
+  - [Ideas from research on parallel and speculative decoding](#failed-research)
+  - [Outside the project's scope](#failed-out-of-scope)
 - [What limits speed now](#limits)
   - [Measurements behind the decisions](#measurements)
 
@@ -145,6 +158,277 @@ below handles.
 |---|---|
 | Fat LTO, one codegen unit, `opt-level 3` | the best of every setting tried |
 | Hot loop kept out of line (`#[inline(never)]`) | 1.4% on `csv-388M` |
+
+<a id="what-did-not-work"></a>
+
+## Part 2: What did not work
+
+Each row was built and timed, or measured well enough to rule it out. "Noise" means the effect
+was below the [noise level](#reading). "Not built" means a measurement or an argument showed
+the gain could not be worth it. Several rows come from techniques of other adaptive binary
+arithmetic decoders (video codecs, papers and their code).
+
+<a id="failed-range-coder"></a>
+
+### Range coder and bit trees
+
+| Strategy | Effect |
+|---|---|
+| Branch-free range normalisation, in five forms: a select of two pre-shifted ranges, a select before the multiply folded into the multiplier, both products (normalised and not) selected after the multiplies, and two hand-written `asm!` forms | 0.88 to 0.98. The normalisation branch is taken once every 7.6 bits, but removing it adds a select to the chain (the compiler turns a select of shifted ranges into a variable shift) and four operations per bit on ports 0 and 6, which cost more than the mispredictions |
+| Table or count-leading-zeros renormalisation (CABAC `norm_shift`, dav1d) | also branch-free normalisation: the same loss |
+| Normalisation decided before the multiply ends, from per-counter thresholds | micro-benchmark 17.5 cycles per bit against 10.8 |
+| Normalisation's rare path out of line (`cold_path()`, as profile-guided optimisation lays it out, or a stub in assembly per site) | noise |
+| Normalisation by select only at the sites where it mispredicts most (align bits, `is_match`, `is_rep`) | noise, although those tests mispredict 10 to 14% of the time |
+| First three bits of every symbol without branching on its kind | 0.93 / 0.96 / 0.88 |
+| Branch instead of select per bit on literal, distance-slot or low distance trees | 0.89 to 1.00 |
+| Select instead of branch on every length-tree level, on the model's greedy set of 14 levels, or with match low level 2 added | slice up to 1.03, but `csv-388M` 0.99 to 1.00: the processor predicts some of those levels better than the model does |
+| Both child counters in one 32-bit load; grandchild counters preloaded | 0.98 to 0.99 |
+| One formula for the counter update of both bit values | no effect |
+| Shorter tree step (25 to 22 instructions per bit) | noise: instruction count is not the limit |
+| Slot-tree roots preloaded during the length tree | `csv-388M` 0.88 |
+| Counter-update table also in the branchy steps and single-bit decodes | noise |
+| Select-form tree step in `asm!`: children loaded one step ahead with the borrow of the compare as index (`sbb`), `code` updated by mask; 19 operations per bit instead of 21 | micro-benchmark 3 to 8% faster; on the files slice -0.7 to +0.7%, `csv-388M` -0.5 to +0.9%: noise |
+| The same step ordered for the scheduler (the next shift issued right after the flag consumers); inline normalisation in that order; reverse-tree bits collected by a 32-entry table | micro-benchmark up to 8% faster; files noise |
+| Update-table load not waiting on the mask (both entries loaded early, or the load issued one cycle later) | 2.3 cycles less per step in a steady loop; files noise |
+| Matched-literal step in `asm!` in the same style | not built: needs all general registers and about 40 operations per step |
+| Mid-pointer and per-state interleaved counter layout, 32-bit counters, per-state code copies | not built |
+| Two bits per step: three bounds, three compares, a two-level select (as in multi-bin CABAC hardware, Sze and Chandrakasan) | micro-benchmark 14.7 cycles per bit against 10.8 |
+| Both next multiplies started before the compare ends (carry-select, as in FFmpeg's x86 CABAC) | micro-benchmark 14.3 cycles per bit against 10.8; the critical path stays 6 cycles |
+| A one-operation exact 1-arm; a carry-save chain; both arms' multiplies hoisted above a bit branch | ruled out on paper: the chain does not get shorter, or the compiler sinks the hoisted values |
+| A run of predicted bits validated by one comparison | the data have no runs: a counter's guess is wrong for 24 to 27% of bits; 0.0 to 0.2% of bits lie in runs of 8 or more |
+| 64-bit window of upcoming input instead of a byte load per normalisation (FFmpeg's CABAC, VP9's `BD_VALUE`, AV1's `dif`), or a 64-bit lazy state | noise (13.30 against 13.35 cycles per bit): it removes a load, not one of the operations on the busy ports |
+| AV1's inverted `dif` | one cycle more per bit: the step then needs `range - bound` before the compare |
+| Bit trees as in 7-Zip's and xz's assembly (`sbb` symbol, preloaded next counter) | already what the select form does; liblzma's assembly decoder is slower than this one (see [measurements](#measurements)) |
+| Rarely used state (reps, pending match) kept in memory; `sbb` node index; `code` update by mask | 0.99 to 1.00, or identical code |
+| `mulx` instead of shift and multiply; a register layout with fewer port 0 and 6 operations | one cycle more per bit; every shift and flag-to-register operation uses those ports, so five per bit is the floor |
+| Guaranteed tail calls (`become`) for a threaded decoder | not available in stable Rust |
+
+<a id="failed-literals"></a>
+
+### Literals
+
+| Strategy | Effect |
+|---|---|
+| Matched literal that branches out at the first mismatch (as `xz-native` does) | 0.98 / 0.99 / 0.98 against the kept form |
+| Matched literal with four candidate counters a step ahead | 0.93 / 0.96 / 0.95 |
+| Matched literal with its first bits decoded by branch | 0.95 to 0.99 |
+| Next literal's root counter loaded inside a matched literal | 0.98 / 0.98 / 0.98 |
+| Branch on a literal bit when its counter is nearly certain (first 4 bits; also on all 8 bits, on slot bits, or only for an unbroken run from the root) | 1.00 / 1.01 / 1.02, but 5 to 7% slower on a binary file |
+| Three leading literal bits by branch | `csv-388M` 0.985 |
+
+<a id="failed-direct-bits"></a>
+
+### Direct distance bits
+
+| Strategy | Effect |
+|---|---|
+| Two divisions instead of one | 0.99 / 1.02 / 1.02, below the one-division form |
+| A division whose operands need nothing computed from `range` | `csv-388M` 1.01 to 1.02, not timed on the TSV files; the early `div r32` form goes further |
+| The `div` instruction in `asm!` on the one-division path, removing the compiler's hidden short-division branch | `csv-388M` -0.6 to -1.4%, slice +1.4 to +3.3% alone (the register allocation of the whole loop changes); the early division removes the same branch |
+| `div r32` alone in the existing one-division structure | 43.4 against 44.7 cycles per call |
+| Truncation computed beside the division by 8 select steps, or the exact code after the first bits by four 2-bit steps | 36 and 42 cycles per call, against 28 |
+| The early division as an out-of-line function | `csv-388M` 0.9% behind the inline form |
+| The early division without the folded normalisation | 0.3% behind: noise |
+| Bit loop up to 8, 12 or 16 bits, or always the loop | 0.94 to 1.01 |
+| 64-bit state with fixed steps of one or two bits | `csv-388M` 0.94 to 0.99 |
+| Out-of-line length decoder or division path | 0.92 to 0.99 |
+| Reciprocal multiply, Newton step, floating-point division | 44 cycles against 18 for `div`: the divisor is used only once |
+| Plain quotient `code / (range >> n)` without a correction; single-precision or `rcpss` estimate | not exact for LZMA |
+| Shorter dividend to speed the division | 17.5 to 17.8 cycles for 8 to 32 quotient bits: no gain |
+| Loop limit 0 or 2 instead of 4 | noise |
+| All align-tree outcomes computed during the division | at most 0.5%; not built |
+
+<a id="failed-matches"></a>
+
+### Matches, prefetching and the window
+
+| Strategy | Effect |
+|---|---|
+| Deferring every match, or every match from 64 KiB or 256 KiB back | `csv-388M` 0.89 to 0.98; TSV files noise (from 256 KiB on full files: 0.99 / 1.01 / 1.00) |
+| Deferred copy inlined at its call sites | `csv-388M` 0.94 to 0.98 |
+| Two pending matches instead of one | noise |
+| Copies in 16-byte or 32-byte steps | noise, or 0.91 on `tsv-210M` |
+| Pending-copy test removed (16 bytes copied either way) | 0.96 to 0.97 on the slice: an inline far load costs more than the 2,600 mispredictions per chunk it removes |
+| Prefetch variants: rep1 to rep3 sources (as soon as `is_rep` is known), the line after a source, on deferral, 16 or 48 bytes after a far source's end (for the rep that continues it), three lines, cache hints T1 / T2 / NTA, plain loads | 0.96 to 1.02. The two prefetches in place cover both bytes needed after a far match 99% of the time |
+| Predicting the next far source (adjacent lines, sequential, stride, stream tables by distance or by region, Markov successor, same column of recent rows, the last 4,096 distances) | 0 to 12% of new far sources are on a predicted line; 97% of their lines were not touched in the last 16,384 far matches |
+| Software cache of hot window regions, or keyed by source address | only 2% of far sources reuse a line within 1,000 far matches; at most 14 to 16% with an unbounded table |
+| Window slack doubled to nine-fold (fewer slides), or 8 MiB instead of 64 MiB with page-moving slides | noise (8 MiB would save 56 MiB of memory) |
+| Huge pages requested explicitly: window mapped at a 2 MiB boundary with `MADV_HUGEPAGE`; `MAP_HUGETLB`, 1 GiB pages, a double-mapped ring buffer | noise: the kernel already backs the window with huge pages (turning them off costs 7%). The others need root or lose huge pages |
+| Ring buffer instead of the window slide; 6-bit codes for `tsv-57M` | not built: page-moving slides cost nothing; 48 MiB instead of 64 does not pay for the packing |
+| Whole window stored as 4-bit codes (15 most frequent byte values plus an escape), with a second copy of the decode loop and an escape list | `tsv-210M` 1.09, but on `tsv-3.4G` 0.98 to 1.00 (1 byte in 448 is an escape), even with a block index on the escape list (first escape per 1,024 positions). The shadow (the only alternative to plain bytes in the code) matches it on `tsv-210M`, is 3% faster on `tsv-435M`, and needs one loop |
+| Byte window plus a packed shadow for the two context bytes only; 4-bit window plus a 2-bit shadow | cache simulation: the shadow is in cache less often than the window it shadows, because the two streams evict each other |
+| A shadow that slides with the window; short reps still read from the byte window | +6.5% time; equal once short reps read the shadow too. The ring and the eviction make the difference |
+| Shadow distance 512 KiB, 256 KiB, 2 MiB or 4 MiB instead of 1 MiB | 512 KiB equal; the others slower |
+| Non-temporal stores for the pack; table expansion instead of `pshufb` | no gain |
+| Shadow forced on `tsv-57M` | 0.76: the automatic rule never creates it there |
+| Matched-literal table in a 4-bit packed decode loop | not needed: far reads go through the shadow and the byte loop, which has the table |
+| Consumed input evicted from the caches after each chunk (`clflush`), so dead lines do not displace the window; also with the shadow when the input is one array in memory | noise |
+| Idle cores keeping slices of the window in their private caches ("L2 farm") | `tsv-210M` 0.62 with 12 helpers, 0.9 to 1.0 with 4 |
+
+<a id="failed-context-bytes"></a>
+
+### Guessing the bytes after a far match
+
+The literal after a far match needs two bytes from the far source, and waits for them. If that
+wait vanished, the TSV files would run at 1.35 / 1.50. The two bytes can be guessed right only
+30 to 44% of the time, and the processor runs only about one symbol past a pending far load.
+
+| Strategy | Effect |
+|---|---|
+| Literal decoded on a guess, checked by a branch | 0.98 / 0.91 / 0.91 with a full-byte guess |
+| Whole literal decoded on a guess and undone when wrong | 0.94 / 1.00 on the TSV files with the best guess |
+| Guess only the context bits a literal actually uses | 21 to 44% right (3.5 to 5.2 bits of entropy) |
+| Only the first 4 literal steps decoded on a guess of the class and the top 4 match-byte bits before the source arrives (right 77 to 97% of the time), only after new-distance far matches, switched off in chunks where it misses | 1.004 to 1.04; noise on the full `tsv-3.4G` |
+| Deferral from 256 KiB or 64 KiB together with that guess | 64 KiB: `tsv-210M` 1.08 in one code layout, `csv-388M` 0.98 |
+| Guess with a software checkpoint and an undo log | 0.38 to 0.91: an undo costs 130 to 570 ns, a right guess saves 44 ns |
+| Last-value or sticky guess instead of a constant | right less often than the constant |
+| Scout: read-only decode ahead on a guess, only to prefetch the next far source | 0.42 to 0.93 |
+| The two bytes loaded early as an ordinary load; the two bytes read before the far copy, or the copy made after the literal | 0.90 to 0.93 for the load: it blocks the processor's reorder window, a prefetch does not. The other two: 1.00 to 1.02, code layout |
+| Starting anything before the two bytes arrive | ruled out: every later bit starts from the `range` and `code` those bytes choose |
+| SIMD decode of a literal under 8 likely contexts during the memory wait | not built: vector lanes are about 3 times slower per bit and hide at most one literal per wait |
+
+<a id="failed-branches"></a>
+
+### Branches and loop variants
+
+Without hardware counters, mispredictions were counted with a software model of a branch
+predictor (TAGE) over the recorded branch outcomes, and replacements were tried for the worst
+sites that are not bit decisions. Per chunk of `tsv-3.4G`:
+
+| Branch sites | Mispredictions | Rate |
+|---|---|---|
+| match length bits (choice, choice 2, trees) | 16,927 | 26.4% |
+| `is_match` | 15,063 | 36.7% |
+| `is_rep`, rep length and rep kind bits | 14,295 | 20 to 31% |
+| normalisation tests, all sites | 34,064 | 7.4% |
+| far copy: exit of the 8-byte loop | 4,744 | 15.4% |
+| `pend_len != 0`, `dist >= DEFER_MIN_DIST`, near copy | 5,983 | 8 to 12% |
+| reverse tree and direct loop branches, `slot < 4`, `slot < 14`, `n <= DIRECT_LOOP_MAX` | 1,480 | 3.6% |
+| division checks (`rem < e`, the compiler's short-division test, fallbacks) | 134 | 0.4% |
+| all sites | 92,755 | 9.7% |
+
+So 50% of mispredictions are bit decisions and 37% are normalisation tests; the rest is 3 to 4%
+of the time.
+
+| Strategy | Effect |
+|---|---|
+| Best joint configuration of a 128-cell factorial of loop switches on sampled chunks, the best four built into the repository's decode loop | sampled chunks 1 to 3% faster, but on full files 1.01 / 1.01 on two TSV files, `tsv-3.4G` 1.004, `csv-388M` 0.965 |
+| Choosing a loop variant per file at run time: two variants in one build, a trial on 64 alternating chunks keeps the faster | noise (0.997 to 1.005) |
+| Rep kind: `is_rep0` and the following bit by select, then one 4-way jump table | 0.99 to 1.00: most rep-kind mispredictions are on `is_rep0_long`, which a merge cannot remove |
+| Slot classes by one jump-table dispatch (reverse trees and direct loop unrolled per bit count) | 0.99 |
+| Deferral decided from the slot (`slot >= 40`) so the branch resolves sooner | noise: an early misprediction costs 80% of a late one |
+| Far copy with one unconditional 16-byte copy first | under 1% |
+| `is_match` decoded at the end of each symbol kind | 0.99 to 1.00 |
+| A new near-copy routine; anything for `n <= DIRECT_LOOP_MAX` or the division checks | not built: bounded by the table at 1,043, 199 and 134 mispredictions per chunk |
+
+<a id="failed-input-output"></a>
+
+### Input, output and checks
+
+| Strategy | Effect |
+|---|---|
+| Zero-copy hand-off of output (the consumer reads in the window) | noise, and unsafe as built |
+| Portable table CRC64 on the decode thread (slicing-by-8 or 16) | 0.89 to 0.94 on `tsv-57M` |
+| Hand-off buffers of 64 KiB | 0.84 on `tsv-57M` |
+| Removing the remaining bounds checks; `#[cold]` error paths | noise |
+| Pre-faulting or reusing the window | at most 0.5%; not built |
+| A separate simple LZMA1 decoder, or delegating legacy formats to `xz-native` | not built: either would be at or below `xz-native`'s speed |
+
+<a id="failed-build"></a>
+
+### Build settings
+
+| Strategy | Effect |
+|---|---|
+| No LTO, thin LTO, 16 codegen units, `opt-level` 2 or `s` | equal or up to 12% slower |
+| `panic = "abort"`, inlining thresholds, code alignment | noise |
+| Build for the native CPU | 0.97 / 0.96 / 0.98 |
+| Profile-guided optimisation | `csv-388M` 0.94 to 0.97; TSV files noise |
+| Function start address as a variable (20 layouts: linker shuffles, alignment flags) | spread 0.2 to 0.45%; no stable way to pin it |
+
+<a id="failed-helper-threads"></a>
+
+### Helper threads around one decode
+
+| Strategy | Effect |
+|---|---|
+| Far-match copies (1 MiB back or more) on a second thread, range decoding on the first | 1.00 / 1.05 / 1.03 for twice the CPU time; far copies are only 5 to 6% of the time |
+| Same with hand-over thresholds of 64 KiB or 256 KiB, records published in batches, or a lagging back thread | 0.94 to 1.01 |
+| A third thread for prefetching, CRC or the window move, with or without the copy pipeline | 0.96 to 1.00 |
+| Decode thread never touches the window and finds the context bytes by following match records | not built: 5 to 32 far hops per byte, each a cache miss |
+| Consumer of the output on its own thread | 1.05 to 1.27 only with a consumer doing heavy per-byte work |
+| A helper core performs the far load and hands back the two bytes | the round trip between cores (82 to 105 ns) is as slow as the load |
+| Two cores leapfrog one chunk symbol by symbol, or a helper computes both continuations of a bit | 41 to 57 ns between cores against 37 ns per symbol |
+| Decoding thread pinned to the fastest virtual CPU | noise; the hypervisor decides placement |
+
+Busy helper cores also slow the decoding core on this machine: by 15% with 4 spinning cores and
+by 50 to 60% with 12.
+
+<a id="failed-one-chain"></a>
+
+### Several cores on one chain of chunks
+
+Most large files are one block with one dictionary reset at the start, followed by tens of
+thousands of chunks that each continue the model of the one before. To decode a chunk ahead of
+time, a core needs its starting model: about 14,000 counters, of which a chunk reads several
+hundred. Every approach below needs that model, and nothing cheaper than the full decode
+produces it.
+
+| Strategy | Effect |
+|---|---|
+| Starting model predicted from the model 1 to 31 chunks before, verified on the counters the chunk reads | 0 of 235,638 chunks accepted on 13 files; 57 to 84% of the counters read are wrong. A synthetic file of one repeated line is accepted every time |
+| Better per-counter predictors (mode, Markov, periodicity, best of several) | 21 to 43% of read counters right; 0 chunks accepted |
+| Only predicting counters that are untouched or saturated | the counters every chunk reads first change hundreds of times per chunk |
+| Speculating only on chunks with a small or fully predictable read set | no such chunk: every chunk reads at least 343 counters |
+| The in-order decoder publishes its model shortly before the end of the chunk | 11 to 17 read counters already wrong one symbol before the end |
+| Decoding only the tail of the chunk before (a counter forgets its start after 149 to 721 updates) | the range coder state inside a chunk is unknown; 0 of 15 million symbols after a derail matched |
+| Warm-up: rebuild the model from the true bits of the last 256 chunks | 1.8 to 3.6% of read counters still wrong |
+| Enumerating entry states, or searching them (a tree search fixing counters one at a time as they are first read, ranked guesses, many cores on different entry-model hypotheses, intervals of counters with a fork on ambiguous decisions) | 2,000 to 10,500 unknown bits per chunk; one wrong counter derails the decode within 1 to 2 compressed bytes |
+| Decoding with guessed counters and "injecting" the true state later | the output stays right for 3 bytes on average after one counter off by one |
+| Decoding from an approximate model and pruning wrong candidates early | a derailed decode is detected only after hundreds of symbols |
+| Identify the entry model from the chunk's own redundancy (end condition, sizes, encoder invariants) | a few hundred bits of checks against 2,000 to 6,200 unknown |
+| Decoding the chunk backwards | needs exactly what is unknown |
+| A "track-only" pass that follows the model without producing output, or a first pass that collects the states | needs the output bytes, so it is the full decode |
+| Self-synchronisation of a wrongly started decode | 0 of 2,160 trials resynchronised: the adaptive model learns the wrong data |
+| Natural quasi-restarts inside a chain (uncompressed chunks, chunks reading few inherited counters) | 0 uncompressed chunks in 246 files; every chunk reads 355 or more counters |
+| State-reset chunks decoded ahead with deferred copies (two-stage) | no file has state-reset chunks; even with the true model, a worker gets a median 0 to 233 bytes before it needs an unknown window byte |
+| Context prediction with rollback on top of two-stage decoding | not built |
+| Predict the next chunk's content, re-encode it with liblzma and compare compressed bytes | a chunk carries about 491,000 bits found nowhere else |
+| Hypothesise the symbol sequence and verify it in parallel | no source of hypotheses, and the check is itself a serial multiply chain |
+| Split the chain inside a chunk (disjoint literal coders, direct bits) | every bit updates the one (range, code) pair; at best 4 cycles per bit against 6 |
+
+<a id="failed-research"></a>
+
+### Ideas from research on parallel and speculative decoding
+
+| Strategy | Effect |
+|---|---|
+| Encoder-side entry points (HEVC wavefront, tiles, entropy slices; Recoil and interleaved rANS; `xz -T` blocks; 7-Zip's LZMA2 threading, which splits only at control bytes `0x01` and `0xE0` or above) | need cooperation from the encoder; a chain of chunks has none |
+| Self-synchronising start anywhere (tANS, Huffman on GPU, deflate) | the range decoder amplifies an error: output survives about `log2(2048/D)` compressed bits after a counter off by `D` |
+| GPU LZ decoders (Gompresso, multians) | same requirements as the two rows above |
+| Two-stage decoding with window markers (pugz, rapidgzip) | those formats have no inherited model; LZMA has |
+| Data-parallel state machines, many hypotheses over all cores | 3,071 to 9,344 unknown bits per chunk; 32 cores cover 5 bits |
+| Bin-level speculation across cores (multi-bin CABAC hardware) | a hand-off between cores costs hundreds of cycles against a 6-cycle chain |
+| Thread-level speculation with value prediction; a "distilled" fast master thread | the value to predict is the model; nothing cheaper than the decode computes it |
+| Search over entry models in order of plausibility under a learned prior (guessing and sequential decoding, Arikan) | the true entry state has a surprisal of 2,712 to 8,986 bits per chunk |
+| Text statistics and encoder regularities as decoding metrics (joint source-channel decoding, Grangetto, Cosman and Olmo) | a chunk does determine its model, but its head brings about 100 unknown bits per compressed byte against 0.1 to 3.7 bits of evidence |
+| That search built, with all counters given except the first k read | found for k = 1 always, k = 2 in half the chunks, k = 3 almost never; a chunk reads 404 to 1,506 counters |
+| Parareal iteration, coupling from the past (a wrong decode as coarse propagator) | a decode from a stale model is further from the truth than no decode; converges one chunk per sweep |
+| Cryptanalysis of adaptive arithmetic coding (Cleary, Irvine and Rinsma-Melchert) | every attack needs known plaintext or repeated resets |
+| Observers, soft or marginalised decoding | the decode diverges within 0 to 2 compressed bytes |
+| Lattice or algebraic attack on the counters | the only equations need a known bit path |
+| Interleaving independent lookups (AMAC, coroutines), pointer jumping, lazy materialisation | need independent work; here the far address is known only about 35 cycles before the bytes are needed |
+| Recent literature on adaptive binary arithmetic decoding | nothing that breaks the chain on one core while staying exact for an existing format |
+
+<a id="failed-out-of-scope"></a>
+
+### Outside the project's scope
+
+| Strategy | Why not |
+|---|---|
+| A sidecar file with the exact coder states, recorded by one decode | the files are decoded once, so the sidecar has no use |
+| Re-encoding the files with multi-threaded `xz` (many blocks) | the decoder must handle files as they are |
+| Decoding several files at once | the goal is several cores on one file |
 
 <a id="limits"></a>
 
