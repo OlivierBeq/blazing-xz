@@ -2,8 +2,25 @@
 name = "blazing-xz"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Fast decompression of .xz, .lzma and .lz data, in pure Rust"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/OlivierBeq/blazing-xz"
+documentation = "https://docs.rs/blazing-xz"
+keywords = ["xz", "lzma", "lzip", "decompression", "compression"]
+categories = ["compression"]
+# What goes into the crates.io package: the library, its Rust tests and their sample files,
+# and the examples. The Python package, docs and CI files are not part of the crate.
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+    "/src/**/*.rs",
+    "/tests/*.rs",
+    "/tests/xz-files/*",
+    "/examples/*.rs",
+]
 
 [lib]
 name = "blazing_xz"
