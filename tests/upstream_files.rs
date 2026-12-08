@@ -329,3 +329,81 @@ fn unsupported_files_fail_as_unsupported() {
         fail_everywhere(name, &load(name), DEFAULT, Unsupported);
     }
 }
+
+/// `test_lzma_get_check` and the `unsupported-check.xz` cases of `test_files.sh`.
+#[test]
+fn check_types_are_reported_and_a_reserved_one_is_skipped() {
+    for (name, kind) in [
+        ("good-1-check-none.xz", CheckKind::None),
+        ("good-1-check-crc32.xz", CheckKind::Crc32),
+        ("good-1-check-crc64.xz", CheckKind::Crc64),
+        ("good-1-check-sha256.xz", CheckKind::Sha256),
+    ] {
+        let layout = read_layout(&load(name)[..]).expect("layout");
+        assert_eq!(layout.blocks.len(), 1, "{name}");
+        assert_eq!(layout.blocks[0].check, kind, "{name}");
+    }
+    let file = load(UNSUPPORTED_CHECK);
+    assert_eq!(decode_everywhere(UNSUPPORTED_CHECK, &file, DEFAULT), HELLO);
+    let layout = read_layout(&file[..]).expect("layout");
+    assert!(matches!(layout.blocks[0].check, CheckKind::Unknown(_)), "{:?}", layout.blocks[0].check);
+}
+
+/// `test_v0_trailing` and `test_v1_trailing`, and the reason the three files are "good" in
+/// `test_files.sh`.
+#[test]
+fn data_after_the_last_lzip_member() {
+    let allow = Settings { lzip_trailing_data: true, ..DEFAULT };
+    for &name in GOOD_WITH_TRAILING_DATA {
+        let file = load(name);
+        // By default an error, after the member itself was delivered.
+        assert_eq!(fail_everywhere(name, &file, DEFAULT, Corrupt), HELLO, "{name}");
+        assert_eq!(decode_everywhere(name, &file, allow), HELLO, "{name}");
+    }
+    // The option changes nothing for files without such data, nor does it excuse a member
+    // that starts with the whole magic and then ends.
+    for &(name, ..) in GOOD.iter().filter(|g| g.0.ends_with(".lz")) {
+        assert_eq!(decode_everywhere(name, &load(name), allow), HELLO, "{name}");
+    }
+    for &(name, want) in BAD.iter().filter(|b| b.0.ends_with(".lz")) {
+        fail_everywhere(name, &load(name), allow, want);
+    }
+    fail_everywhere("unsupported-1-v234.lz", &load("unsupported-1-v234.lz"), allow, Unsupported);
+}
+
+/// `test_memlimit.c`, `test_invalid_memlimit` of `test_lzip_decoder.c` and
+/// `test_reuse_after_failure` of `test_alone_decoder.c`. Upstream's limit that is too low,
+/// 1234 bytes, is too low here as well. Its limits that are high enough (1 and 2 MiB) are
+/// not, because this crate counts working room next to the dictionary: 8 MiB for `.xz`,
+/// 1 MiB for the legacy formats.
+#[test]
+fn memory_limit() {
+    for (name, enough) in
+        [("good-1-check-crc32.xz", 9u64 << 20), ("good-unknown_size-with_eopm.lzma", 2 << 20), ("good-1-v1.lz", 2 << 20)]
+    {
+        let file = load(name);
+        for low in [1u64, 100, 1234] {
+            let out = fail_everywhere(name, &file, Settings { memlimit: low, ..DEFAULT }, Memory);
+            assert!(out.is_empty(), "{name}: output under a limit of {low}");
+        }
+        assert_eq!(decode_everywhere(name, &file, Settings { memlimit: enough, ..DEFAULT }), HELLO, "{name}");
+    }
+    // The `.lzma` file with its dictionary size changed from 4 KiB to 8 MiB: refused under
+    // 1 MiB, and the unchanged file decodes afterwards.
+    let good = load("good-unknown_size-with_eopm.lzma");
+    let mut big = good.clone();
+    assert_eq!(big[1..5], [0x00, 0x10, 0x00, 0x00]);
+    big[2] = 0x00;
+    big[3] = 0x80;
+    fail_everywhere("8 MiB dictionary", &big, Settings { memlimit: 1 << 20, ..DEFAULT }, Memory);
+    assert_eq!(decode_everywhere("8 MiB dictionary, no limit", &big, DEFAULT), HELLO);
+    assert_eq!(decode_everywhere("4 KiB dictionary", &good, Settings { memlimit: 2 << 20, ..DEFAULT }), HELLO);
+}
+
+/// `test_stream_buffer_decode.c`: the file whole, and one byte short.
+#[test]
+fn a_file_one_byte_short_is_truncated() {
+    let file = load("good-1-check-crc32.xz");
+    assert_eq!(decode_everywhere("whole", &file, DEFAULT), HELLO);
+    fail_everywhere("one byte short", &file[..file.len() - 1], DEFAULT, Truncated);
+}
