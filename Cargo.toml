@@ -1,6 +1,14 @@
+# The Python bindings (`bindings/`, built with maturin from `pyproject.toml`) share this
+# lock file, release profile and target folder. Cargo commands run here act on the library.
+[workspace]
+members = ["bindings"]
+
+[workspace.package]
+version = "0.1.0"
+
 [package]
 name = "blazing-xz"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.89"
 description = "Fast decompression of .xz, .lzma and .lz data, in pure Rust"
