@@ -78,7 +78,10 @@ pub fn evict(bytes: &[u8]) {
         // CPUID leaf 7, EBX bit 23: CLFLUSHOPT. Asked once: CPUID is slow in a virtual
         // machine.
         static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*HAS.get_or_init(|| core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 23) != 0) {
+        // SAFETY: every x86_64 processor has CPUID.
+        #[allow(unused_unsafe)]
+        let has = || unsafe { core::arch::x86_64::__cpuid_count(7, 0) }.ebx & (1 << 23) != 0;
+        if !*HAS.get_or_init(has) {
             return;
         }
         let r = bytes.as_ptr_range();
