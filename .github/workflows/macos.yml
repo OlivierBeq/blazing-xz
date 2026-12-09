@@ -1,0 +1,29 @@
+name: macOS
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked -p blazing-xz-python -- -D warnings
+      - run: cargo test --release --locked
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e ".[testing]" pytest-cov
+      - run: pytest tests/ --cov=blazing_xz --cov-report=term-missing -x

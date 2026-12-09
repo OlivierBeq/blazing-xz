@@ -28,7 +28,7 @@ How the repository is organised, and how to build, test, benchmark and release i
 | `benchmarks/compare.py` | interleaved comparison of saved builds |
 | `docs/` | this documentation, the [optimisation strategies](strategies.md) and the [performance measurements](benchmarks.md) |
 | `.cargo/config.toml` | release build aliases, one output folder per target |
-| `.github/workflows/` | `ci.yml` (lint and tests on every push) and `release.yml` (wheels and publication) |
+| `.github/workflows/` | `ci.yml` (lint and tests on every push), `macos.yml` (the same tests on macOS) and `release.yml` (wheels and publication) |
 
 Modules of the library:
 
@@ -172,12 +172,15 @@ Python wheels for one platform are built with
 
 ## Publishing a release
 
-Two workflows run on GitHub:
+Three workflows run on GitHub:
 
 - `.github/workflows/ci.yml`, on every push to `main` or `dev` and every pull request:
-  ruff, pyroma, clippy and the Rust tests on Linux, Windows and macOS, a build with the oldest
+  ruff, pyroma, clippy and the Rust tests on Linux and Windows, a build with the oldest
   supported Rust (1.89), a check of the crates.io package, and the Python tests with Python
-  3.11 to 3.13 on the three systems.
+  3.11 to 3.13 on both systems.
+- `.github/workflows/macos.yml`, on the same events: clippy, the Rust tests and the Python
+  tests (Python 3.13) on macOS, in one job. It is separate because GitHub's macOS runners can
+  be unavailable for a while, which would otherwise fail the main workflow.
 - `.github/workflows/release.yml`, when a GitHub release is published (or by hand, to test
   everything without publishing).
 
