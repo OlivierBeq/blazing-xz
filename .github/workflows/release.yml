@@ -47,7 +47,7 @@ jobs:
     name: wheel ${{ matrix.p.name }}
     runs-on: ${{ matrix.p.runner }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         p:
           # Linux (glibc): built in the manylinux2014 containers, so they run on glibc 2.17+
@@ -149,7 +149,7 @@ jobs:
     needs: wheels
     runs-on: ${{ matrix.runner }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - { wheel: linux-x86_64, runner: ubuntu-latest, python: "3.11" }
@@ -188,7 +188,7 @@ jobs:
     needs: wheels
     runs-on: ${{ matrix.runner }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           # 32-bit x86 runs natively on the x86-64 machine; the others under QEMU.
@@ -248,7 +248,7 @@ jobs:
     name: Rust tests ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
@@ -365,7 +365,7 @@ jobs:
     needs: publish
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
     steps:
