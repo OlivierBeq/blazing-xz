@@ -1,6 +1,7 @@
 # Performance
 
-How fast blazing-xz decodes, against `xz-native` (a pure-Rust XZ library). All figures come from one machine, an Intel Core i9-13950HX laptop
+How fast blazing-xz decodes, against `xz-native` (a pure-Rust XZ library) and Python's
+standard `lzma` module. All figures come from one machine, an Intel Core i9-13950HX laptop
 running Linux under WSL2, so the ratios matter more than the absolute times. How the decoder
 reached this speed is described in [strategies.md](strategies.md).
 
@@ -12,6 +13,7 @@ reached this speed is described in [strategies.md](strategies.md).
 - [One thread](#one-thread)
   - [Against xz-native](#one-thread-against-xz-native)
   - [All test files](#all-test-files)
+- [Python](#python)
 - [Several threads](#several-threads)
   - [Files with many blocks](#files-with-many-blocks)
   - [A block with dictionary resets](#a-block-with-dictionary-resets)
@@ -27,6 +29,7 @@ reached this speed is described in [strategies.md](strategies.md).
 | Comparison | Result |
 |---|---|
 | One thread, against `xz-native` | 1.15× to 1.55× faster |
+| Python, against the `lzma` module | about 1.7× faster |
 | Files with many blocks (`xz -T0`), 4 and 8 threads | as fast as `xz-native` with the same threads, or up to 8% faster |
 | One block with 285 dictionary resets, 4 / 8 / 16 threads | 3.9× / 7.1× / 10.5× the speed of one thread |
 | `.lzma` and `.lz` files, against `xz-native` | 1.02× to 1.22× faster |
@@ -166,6 +169,24 @@ by several percent either way; the totals are what count. Seconds.
 
 On a slow filesystem, the read-ahead thread decodes the 14 files 1.65× faster than
 `xz-native`. On a local disk, the read-ahead thread brings no measurable gain.
+
+<a id="python"></a>
+
+## Python
+
+One thread, local disk, page cache warm, median of 3 runs, seconds.
+
+| Call | `tsv-57M` (57 MB → 513 MB) | `tsv-210M` (210 MB → 563 MB) |
+|---|---:|---:|
+| `lzma.decompress(data)` (standard library) | 2.26 | 8.26 |
+| `blazing_xz.decompress(data)` | 1.36 | 4.88 |
+| `blazing_xz.decompress_file(src, dst)`, output written to disk | 1.40 | 5.59 |
+| `blazing_xz.open(path)`, reads of 1 MiB | 1.32 | 5.62 |
+| `blazing_xz.open(path)`, line by line | 1.33 | 5.31 |
+| Rust, same decoder, output discarded (for reference) | 1.35 | 4.81 |
+
+`blazing_xz.decompress` is 1.66× and 1.69× as fast as `lzma.decompress`, and within 1.5% of
+the Rust decoder: the Python layer adds almost nothing.
 
 <a id="several-threads"></a>
 
