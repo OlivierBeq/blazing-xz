@@ -3,6 +3,7 @@
 """``blazing_xz.decompress``: bytes in, bytes out."""
 
 import array
+import hashlib
 import lzma
 import mmap
 import threading
@@ -101,6 +102,13 @@ def test_declared_size_is_checked():
     assert blazing_xz.decompress(alone) == text
 
 
+# Older liblzma builds lack the ARM64 filter.
+EXPECTED_SHA256 = {
+    "good-1-arm64-lzma2-1.xz": "022bfaefea07d1647ac4ffdebd3a3e511202664207a3cd67f5af5b32e87ef524",
+    "good-1-arm64-lzma2-2.xz": "022bfaefea07d1647ac4ffdebd3a3e511202664207a3cd67f5af5b32e87ef524",
+}
+
+
 def test_corpus_good():
     for path in sorted(CORPUS.glob("good-*")):
         data = path.read_bytes()
@@ -113,6 +121,9 @@ def test_corpus_good():
         elif path.name.startswith("good-0"):
             # Streams without blocks (the standard module refuses the padded one).
             assert blazing_xz.decompress(data) == b"", path.name
+        elif path.name in EXPECTED_SHA256:
+            digest = hashlib.sha256(blazing_xz.decompress(data)).hexdigest()
+            assert digest == EXPECTED_SHA256[path.name], path.name
         else:
             assert blazing_xz.decompress(data) == lzma.decompress(data), path.name
 
