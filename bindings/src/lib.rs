@@ -58,12 +58,22 @@ fn os_error(py: Python<'_>, e: &io::Error, path: &Path) -> PyErr {
     let Some(code) = e.raw_os_error() else {
         return PyOSError::new_err(format!("{e}: {}", path.display()));
     };
+    let path = path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        // A Windows error code, not an errno: Python maps `winerror` to the errno.
+        let msg = e.to_string();
+        let strerror = msg
+            .strip_suffix(&format!(" (os error {code})"))
+            .unwrap_or(&msg)
+            .to_owned();
+        return PyOSError::new_err((code, strerror, path, code));
+    }
     let strerror = py
         .import("os")
         .and_then(|os| os.call_method1("strerror", (code,)))
         .and_then(|s| s.extract::<String>())
         .unwrap_or_else(|_| e.to_string());
-    PyOSError::new_err((code, strerror, path.to_string_lossy().into_owned()))
+    PyOSError::new_err((code, strerror, path))
 }
 
 fn from_error(py: Python<'_>, e: Error) -> PyErr {
