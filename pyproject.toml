@@ -1,0 +1,119 @@
+[build-system]
+requires = ["maturin>=1.9,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "blazing-xz"
+dynamic = ["version"]
+description = "Fast decompression of .xz, .lzma and .lz data, in pure Rust"
+requires-python = ">=3.11"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Olivier J. M. Béquignon", email = "olivier.bequignon.maintainer@gmail.com" },
+]
+maintainers = [
+    { name = "Olivier J. M. Béquignon", email = "olivier.bequignon.maintainer@gmail.com" },
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: System :: Archiving :: Compression",
+    "Typing :: Typed",
+]
+keywords = ["xz", "lzma", "lzip", "decompression", "compression"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/OlivierBeq/blazing-xz"
+Repository = "https://github.com/OlivierBeq/blazing-xz"
+Issues = "https://github.com/OlivierBeq/blazing-xz/issues"
+
+[project.optional-dependencies]
+testing = [
+    "pytest",
+]
+
+[tool.maturin]
+# The extension module is the `bindings/` crate; the Python code is in `python/blazing_xz/`.
+manifest-path = "bindings/Cargo.toml"
+python-source = "python"
+module-name = "blazing_xz._core"
+locked = true
+strip = true
+include = [{ path = "Cargo.lock", format = "sdist" }]
+exclude = [
+    { path = "docs/**/*", format = "sdist" },
+    { path = "TO_REMOVE/**/*", format = "sdist" },
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["blazing_xz"]
+omit = ["*/__main__.py"]
+
+[tool.coverage.report]
+fail_under = 95
+exclude_also = [
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors (flake8)
+    "W",    # pycodestyle warnings (flake8)
+    "F",    # pyflakes (flake8)
+    "I",    # import sorting (isort, flake8-isort)
+    "N",    # naming conventions (pep8-naming)
+    "D",    # docstring conventions (pydocstyle, flake8-docstrings)
+    "UP",   # pyupgrade
+    "B",    # bugbear (flake8-bugbear)
+    "A",    # shadowed builtins (flake8-builtins)
+    "COM",  # trailing commas (flake8-commas)
+    "C4",   # comprehensions (flake8-comprehensions)
+    "T20",  # print statements (flake8-print)
+    "S",    # security (flake8-bandit)
+]
+ignore = [
+    "UP009", # UTF-8 coding declaration: kept deliberately in every file, do not strip
+]
+
+[tool.ruff.lint.per-file-ignores]
+"benchmarks/*" = [
+    "T201",  # a command-line script prints its results
+    "S603",  # runs the benchmark builds it is given
+    "D103",  # script-local helpers
+]
+"tests/*" = [
+    "S101",  # assert usage is expected in tests
+    "S311",  # pseudo-random test data is fine
+    "D",     # tests are not held to docstring conventions
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["blazing_xz", "tests"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.mypy]
+python_version = "3.11"
+exclude = ["build", "dist", "target"]
