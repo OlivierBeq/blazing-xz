@@ -186,7 +186,9 @@ Three workflows run on GitHub:
 
 The release workflow:
 
-1. checks that the release tag is `v` followed by the version in `Cargo.toml`;
+1. checks that `Cargo.toml` and `Cargo.lock` carry the version in
+   `python/blazing_xz/__init__.py` and, for a published release, that the release tag is `v`
+   followed by it;
 2. builds the wheels: Linux with glibc 2.17+ (x86-64, x86, ARM64, ARMv7, POWER, IBM Z) and
    musl 1.2+ (x86-64, ARM64), macOS 11+ on Apple Silicon and 10.12+ on Intel, Windows (x64,
    x86, ARM64). Each wheel serves CPython 3.11 and later. It also builds the source package;
@@ -226,11 +228,13 @@ the source package and needs Rust.
 
 ### Each release
 
-1. Set the version in `Cargo.toml` (`[workspace.package] version`, which the Python package
-   uses as well), run `cargo update --workspace` so `Cargo.lock` follows, commit and push.
-   Wait for the CI workflow to pass.
-2. Optionally, run the release workflow by hand (Actions > Release > Run workflow): it builds
-   and tests everything without publishing.
+1. Set `__version__` in `python/blazing_xz/__init__.py`, the one place the version is
+   written. Run `python scripts/sync_version.py`: it copies it into `Cargo.toml`
+   (`[workspace.package] version`, which both crates and the Python package use) and runs
+   `cargo update --workspace` so `Cargo.lock` follows. Commit and push, and wait for the CI
+   workflow to pass: it fails if the three files disagree.
+2. Optionally, run the release workflow by hand (Actions > Release > Run workflow): it checks
+   the version, builds and tests everything without publishing.
 3. On GitHub, draft a new release: create a tag `vX.Y.Z` equal to the version on the release
    commit, write or generate the notes, and publish. Mark it as a pre-release for versions
    such as `0.2.0-rc.1`; PyPI shows those as `0.2.0rc1`.

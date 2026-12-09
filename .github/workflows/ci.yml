@@ -20,7 +20,9 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install ruff
-      - run: ruff check python tests benchmarks
+      - run: ruff check python tests benchmarks scripts
+      - name: Cargo.toml and Cargo.lock carry the version of __init__.py
+        run: python scripts/sync_version.py --check
 
   pyroma:
     runs-on: ubuntu-latest

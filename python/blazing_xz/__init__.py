@@ -17,7 +17,6 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
-from ._core import __version__
 from ._core import decompress as _decompress
 from ._core import decompress_file as _decompress_file
 from ._core import detect_format_of as _detect_format
@@ -25,6 +24,10 @@ from ._core import info_data as _info_data
 from ._core import info_path as _info_path
 from ._errors import BlazingXZError, CorruptError, MemoryLimitError, TruncatedError, UnsupportedError
 from ._file import BlazingXZFile, open  # noqa: A004 - mirrors lzma.open / gzip.open
+
+# The one place the version is written: scripts/sync_version.py copies it into Cargo.toml,
+# which gives it to the Rust crates and, through maturin, to the Python package.
+__version__ = "0.1.0"
 
 __all__ = [
     "BlazingXZError",

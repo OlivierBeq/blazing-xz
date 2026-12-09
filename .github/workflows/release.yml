@@ -22,24 +22,32 @@ env:
 
 jobs:
   version:
-    name: tag matches the version
-    if: github.event_name == 'release'
+    name: version (and tag) match
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Compare the tag with Cargo.toml
-        shell: python
+      # --check fails if Cargo.toml or Cargo.lock differ from __init__.py, else prints the version.
+      - name: Cargo.toml and Cargo.lock carry the version of __init__.py
+        id: check
+        shell: bash
+        run: |
+          version=$(python scripts/sync_version.py --check)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A run by hand has no tag to compare.
+      - name: Compare the tag with the version
+        if: github.event_name == 'release'
+        shell: bash
         env:
           TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
-          import os, sys, tomllib
-          version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
-          tag = os.environ["TAG"]
-          if tag != f"v{version}":
-              sys.exit(f"tag {tag} does not match the version in Cargo.toml ({version})")
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "tag $TAG does not match the version in python/blazing_xz/__init__.py ($VERSION)" >&2
+            exit 1
+          fi
 
   # ---- build ------------------------------------------------------------------------------
 

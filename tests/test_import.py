@@ -4,12 +4,15 @@ import tomllib
 from pathlib import Path
 
 import blazing_xz
+from blazing_xz import _core
 
 
 def test_version():
     assert isinstance(blazing_xz.__version__, str)
+    # The extension module is built with the version of Cargo.toml, copied from __init__.py.
+    assert _core.__version__ == blazing_xz.__version__
     cargo = tomllib.loads((Path(__file__).parents[1] / "Cargo.toml").read_text(encoding="utf-8"))
-    assert blazing_xz.__version__ == cargo["workspace"]["package"]["version"]
+    assert cargo["workspace"]["package"]["version"] == blazing_xz.__version__
 
 
 def test_public_names():
