@@ -225,7 +225,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
       - name: Install the wheel and run the tests in the container
         # As in test-native: pip must pick this platform's wheel from all of them.
         run: |
