@@ -60,8 +60,11 @@ jobs:
         p:
           # Linux (glibc): built in the manylinux2014 containers, so they run on glibc 2.17+
           # (maturin refuses the wheel if it needs a newer glibc symbol).
+          # i686 jobs stay on ubuntu-24.04: on 26.04, Docker blocks the system call 32-bit
+          # x86 glibc uses for sockets, so i386 containers have no network
+          # (https://github.com/actions/runner-images/issues/14790).
           - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64, manylinux: "2014" }
-          - { name: linux-i686, runner: ubuntu-latest, target: i686, manylinux: "2014" }
+          - { name: linux-i686, runner: ubuntu-24.04, target: i686, manylinux: "2014" }
           - { name: linux-aarch64, runner: ubuntu-latest, target: aarch64, manylinux: "2014" }
           - { name: linux-armv7, runner: ubuntu-latest, target: armv7, manylinux: "2014" }
           - { name: linux-ppc64le, runner: ubuntu-latest, target: ppc64le, manylinux: "2014" }
@@ -199,8 +202,9 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          # 32-bit x86 runs natively on the x86-64 machine; the others under QEMU.
-          - { wheel: linux-i686, runner: ubuntu-latest, platform: linux/386, image: "python:3.12-slim" }
+          # 32-bit x86 runs natively on the x86-64 machine (on ubuntu-24.04, see the wheels
+          # job); the others under QEMU.
+          - { wheel: linux-i686, runner: ubuntu-24.04, platform: linux/386, image: "python:3.12-slim" }
           - { wheel: linux-armv7, runner: ubuntu-latest, platform: linux/arm/v7, image: "python:3.12-slim" }
           - { wheel: linux-ppc64le, runner: ubuntu-latest, platform: linux/ppc64le, image: "python:3.12-slim" }
           # Big-endian: checks the byte-order handling of the decoder.
@@ -213,7 +217,7 @@ jobs:
               image: "quay.io/pypa/manylinux2014_x86_64", python: /opt/python/cp311-cp311/bin/python }
           - { wheel: linux-aarch64, runner: ubuntu-24.04-arm, platform: linux/arm64,
               image: "quay.io/pypa/manylinux2014_aarch64", python: /opt/python/cp311-cp311/bin/python }
-          - { wheel: linux-i686, runner: ubuntu-latest, platform: linux/386,
+          - { wheel: linux-i686, runner: ubuntu-24.04, platform: linux/386,
               image: "quay.io/pypa/manylinux2014_i686", python: /opt/python/cp311-cp311/bin/python }
     steps:
       - uses: actions/checkout@v7
