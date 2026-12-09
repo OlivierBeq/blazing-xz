@@ -116,7 +116,8 @@ def test_corpus_good():
             with pytest.raises(blazing_xz.CorruptError):
                 blazing_xz.decompress(data)
             assert blazing_xz.decompress(data, lzip_trailing_data=True) == HELLO
-        elif path.suffix == ".lz":
+        elif path.suffix == ".lz" or path.name == "good-known_size-with_eopm.lzma":
+            # liblzma before 5.4 rejects a .lzma file with both a known size and an end marker.
             assert blazing_xz.decompress(data) == HELLO, path.name
         elif path.name.startswith("good-0"):
             # Streams without blocks (the standard module refuses the padded one).
