@@ -221,6 +221,11 @@ fn real_x86() -> Vec<(String, Vec<u8>)> {
     let candidates = [std::env::current_exe().ok(), Some("/usr/bin/python3".into())];
     for path in candidates.into_iter().flatten() {
         if let Ok(mut bytes) = std::fs::read(&path) {
+            // Under 1 MiB, a file is a launcher rather than a program (macOS's
+            // /usr/bin/python3 is one), with too little code to show anything.
+            if bytes.len() < 1 << 20 {
+                continue;
+            }
             bytes.truncate(3 << 20);
             v.push((path.display().to_string(), bytes));
         }
