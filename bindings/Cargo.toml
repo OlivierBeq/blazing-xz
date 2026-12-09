@@ -1,0 +1,22 @@
+[package]
+name = "blazing-xz-python"
+version.workspace = true
+edition = "2021"
+rust-version = "1.89"
+description = "Python bindings of blazing-xz (the blazing_xz._core extension module)"
+license = "MIT"
+repository = "https://github.com/OlivierBeq/blazing-xz"
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+# Tested from Python (tests/test_*.py); a cdylib that links against libpython has no Rust tests.
+test = false
+doctest = false
+
+[dependencies]
+blazing-xz = { path = ".." }
+# abi3: one wheel per platform serves every CPython from 3.11 on (3.11 is the first whose
+# limited API has the buffer protocol, used to decode bytes-like objects without a copy).
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
