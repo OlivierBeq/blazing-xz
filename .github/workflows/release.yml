@@ -1,0 +1,390 @@
+name: Release
+
+# Builds the wheels and the source distribution, tests each wheel on its own platform
+# (natively, or under QEMU where GitHub has no such machine), runs the Rust tests and checks
+# the Rust crate. When a GitHub release is published, it then publishes to PyPI and
+# crates.io and attaches the wheels and the sdist to the release. Run by hand, it builds and
+# tests without publishing. See docs/development.md, "Publishing a release".
+#
+# One abi3 wheel per platform serves every CPython from 3.11 on. The decoder picks its
+# vector routines at run time, so no CPU-specific build is needed.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: tag matches the version
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Compare the tag with Cargo.toml
+        shell: python
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          import os, sys, tomllib
+          version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          tag = os.environ["TAG"]
+          if tag != f"v{version}":
+              sys.exit(f"tag {tag} does not match the version in Cargo.toml ({version})")
+
+  # ---- build ------------------------------------------------------------------------------
+
+  wheels:
+    name: wheel ${{ matrix.p.name }}
+    runs-on: ${{ matrix.p.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        p:
+          # Linux (glibc): built in the manylinux2014 containers, so they run on glibc 2.17+
+          # (maturin refuses the wheel if it needs a newer glibc symbol).
+          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64, manylinux: "2014" }
+          - { name: linux-i686, runner: ubuntu-latest, target: i686, manylinux: "2014" }
+          - { name: linux-aarch64, runner: ubuntu-latest, target: aarch64, manylinux: "2014" }
+          - { name: linux-armv7, runner: ubuntu-latest, target: armv7, manylinux: "2014" }
+          - { name: linux-ppc64le, runner: ubuntu-latest, target: ppc64le, manylinux: "2014" }
+          - { name: linux-s390x, runner: ubuntu-latest, target: s390x, manylinux: "2014" }
+          # Linux (musl: Alpine and other musl distributions).
+          - { name: musllinux-x86_64, runner: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
+          - { name: musllinux-aarch64, runner: ubuntu-latest, target: aarch64, manylinux: musllinux_1_2 }
+          # macOS: both built on the Apple Silicon machine; the oldest macOS each one runs on
+          # is fixed here (it becomes part of the wheel's tag).
+          - { name: macos-arm64, runner: macos-latest, target: aarch64-apple-darwin, macos: "11.0" }
+          - { name: macos-x86_64, runner: macos-latest, target: x86_64-apple-darwin, macos: "10.12" }
+          # Windows: each on a machine with a Python of the same architecture.
+          - { name: windows-x64, runner: windows-latest, target: x64, python-arch: x64 }
+          - { name: windows-x86, runner: windows-latest, target: x86, python-arch: x86 }
+          - { name: windows-arm64, runner: windows-11-arm, target: aarch64, python-arch: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.p.python-arch }}
+      - uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.p.macos }}
+        with:
+          target: ${{ matrix.p.target }}
+          manylinux: ${{ matrix.p.manylinux }}
+          args: --release --locked --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.p.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheel-tags:
+    # pip installs a wheel only if its tag matches the machine: check that each platform got
+    # exactly one wheel, for CPython 3.11+ (abi3), with the promised minimum system.
+    needs: wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Check the wheel tags
+        shell: python
+        run: |
+          import pathlib, sys
+          expected = {
+              "manylinux_2_17_x86_64", "manylinux_2_17_i686", "manylinux_2_17_aarch64",
+              "manylinux_2_17_armv7l", "manylinux_2_17_ppc64le", "manylinux_2_17_s390x",
+              "musllinux_1_2_x86_64", "musllinux_1_2_aarch64",
+              "macosx_11_0_arm64", "macosx_10_12_x86_64",
+              "win_amd64", "win32", "win_arm64",
+          }
+          found, errors = {}, []
+          for whl in sorted(pathlib.Path("dist").glob("*.whl")):
+              print(whl.name)
+              _name, _version, python, abi, platforms = whl.stem.split("-")
+              if (python, abi) != ("cp311", "abi3"):
+                  errors.append(f"{whl.name}: built for {python}-{abi}, not cp311-abi3")
+              for tag in set(platforms.split(".")) & expected:
+                  found.setdefault(tag, []).append(whl.name)
+          errors += [f"no wheel for {tag}" for tag in sorted(expected - found.keys())]
+          errors += [f"{tag} in several wheels: {names}" for tag, names in found.items() if len(names) > 1]
+          sys.exit("\n".join(errors) or None)
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - name: Check the contents
+        run: |
+          tar -tzf dist/*.tar.gz | tee files.txt
+          for f in Cargo.lock bindings/Cargo.toml bindings/src/lib.rs src/lib.rs python/blazing_xz/__init__.py; do
+            grep -q "/$f\$" files.txt || { echo "missing from the sdist: $f"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # ---- test -------------------------------------------------------------------------------
+
+  test-native:
+    name: test ${{ matrix.wheel }} (Python ${{ matrix.python }})
+    needs: wheels
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { wheel: linux-x86_64, runner: ubuntu-latest, python: "3.11" }
+          - { wheel: linux-x86_64, runner: ubuntu-latest, python: "3.13" }
+          - { wheel: linux-aarch64, runner: ubuntu-24.04-arm, python: "3.12" }
+          - { wheel: macos-arm64, runner: macos-latest, python: "3.11" }
+          - { wheel: macos-arm64, runner: macos-latest, python: "3.13" }
+          - { wheel: macos-x86_64, runner: macos-15-intel, python: "3.12" }
+          - { wheel: windows-x64, runner: windows-latest, python: "3.11" }
+          - { wheel: windows-x64, runner: windows-latest, python: "3.13" }
+          - { wheel: windows-x86, runner: windows-latest, python: "3.12", arch: x86 }
+          - { wheel: windows-arm64, runner: windows-11-arm, python: "3.12", arch: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.arch }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Install the wheel and run the tests
+        shell: bash
+        # As `pip install blazing-xz` from PyPI: pip sees every wheel and the sdist and must
+        # pick this machine's wheel itself; --only-binary makes it fail instead of compiling
+        # the sdist. The tests import the installed wheel (python/ is not on the path).
+        run: |
+          python -m pip install pytest
+          python -m pip install --no-index --find-links dist --only-binary :all: blazing-xz
+          python -c "import blazing_xz, sys; print(blazing_xz.__version__, blazing_xz.__file__, sys.version)"
+          python -m pytest -q -p no:cacheprovider tests
+
+  test-emulated:
+    name: test ${{ matrix.wheel }} (${{ matrix.image }}, ${{ matrix.platform }})
+    needs: wheels
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 32-bit x86 runs natively on the x86-64 machine; the others under QEMU.
+          - { wheel: linux-i686, runner: ubuntu-latest, platform: linux/386, image: "python:3.12-slim" }
+          - { wheel: linux-armv7, runner: ubuntu-latest, platform: linux/arm/v7, image: "python:3.12-slim" }
+          - { wheel: linux-ppc64le, runner: ubuntu-latest, platform: linux/ppc64le, image: "python:3.12-slim" }
+          # Big-endian: checks the byte-order handling of the decoder.
+          - { wheel: linux-s390x, runner: ubuntu-latest, platform: linux/s390x, image: "python:3.12-slim" }
+          - { wheel: musllinux-x86_64, runner: ubuntu-latest, platform: linux/amd64, image: "python:3.12-alpine" }
+          - { wheel: musllinux-aarch64, runner: ubuntu-24.04-arm, platform: linux/arm64, image: "python:3.12-alpine" }
+          # The oldest systems the glibc wheels promise: glibc 2.17 (CentOS 7) with
+          # Python 3.11, in the image the wheels were built for.
+          - { wheel: linux-x86_64, runner: ubuntu-latest, platform: linux/amd64,
+              image: "quay.io/pypa/manylinux2014_x86_64", python: /opt/python/cp311-cp311/bin/python }
+          - { wheel: linux-aarch64, runner: ubuntu-24.04-arm, platform: linux/arm64,
+              image: "quay.io/pypa/manylinux2014_aarch64", python: /opt/python/cp311-cp311/bin/python }
+          - { wheel: linux-i686, runner: ubuntu-latest, platform: linux/386,
+              image: "quay.io/pypa/manylinux2014_i686", python: /opt/python/cp311-cp311/bin/python }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: docker/setup-qemu-action@v3
+      - name: Install the wheel and run the tests in the container
+        # As in test-native: pip must pick this platform's wheel from all of them.
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} -e PYTHONDONTWRITEBYTECODE=1 \
+            -e PY=${{ matrix.python || 'python' }} \
+            -v "$PWD:/io" -w /io ${{ matrix.image }} sh -c '
+              "$PY" -m pip install -q pytest &&
+              "$PY" -m pip install --no-index --find-links dist --only-binary :all: blazing-xz &&
+              "$PY" -c "import blazing_xz, platform; print(blazing_xz.__version__, platform.machine(), platform.libc_ver())" &&
+              "$PY" -m pytest -q -p no:cacheprovider tests'
+
+  test-sdist:
+    # Installs as a user without a matching wheel would: compiled from the source package.
+    needs: sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+      - name: Install from the sdist and run the tests
+        run: |
+          python -m pip install dist/*.tar.gz pytest
+          python -m pytest -q -p no:cacheprovider tests
+
+  rust-tests:
+    name: Rust tests ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test (the library; the bindings are tested through Python)
+        run: cargo test --release --locked
+
+  rust-tests-big-endian:
+    # A subset under QEMU (the full suite takes a few minutes natively, an hour emulated).
+    name: Rust tests s390x (big-endian, QEMU)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_LINKER: s390x-linux-gnu-gcc
+      CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_RUNNER: qemu-s390x -L /usr/s390x-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: s390x-unknown-linux-gnu
+      - name: Install the cross linker and QEMU
+        run: sudo apt-get update && sudo apt-get install -y gcc-s390x-linux-gnu qemu-user
+      - name: cargo test
+        run: >
+          cargo test --release --locked --target s390x-unknown-linux-gnu
+          --lib --test upstream_files --test upstream_headers --test upstream_compress
+          --test filter --test roundtrip
+
+  crate:
+    # The package crates.io will receive: its file list, and a build of it on its own.
+    name: Rust crate package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo package --locked --list
+      - run: cargo publish --locked --dry-run
+
+  # ---- publish ----------------------------------------------------------------------------
+
+  publish:
+    name: publish to PyPI
+    if: github.event_name == 'release'
+    needs: [version, wheel-tags, test-native, test-emulated, test-sdist, rust-tests, rust-tests-big-endian, crate]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          # A re-run after a partial upload sends only the missing files.
+          skip-existing: true
+
+  publish-crate:
+    # Trusted publishing: crates.io exchanges this job's OpenID Connect token for a short-lived
+    # API token. The crate must have been published once by hand before this can be set up.
+    name: publish to crates.io
+    if: github.event_name == 'release'
+    needs: [version, wheel-tags, test-native, test-emulated, test-sdist, rust-tests, rust-tests-big-endian, crate]
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Skip a version that is already on crates.io (the first one is published by hand)
+        id: exists
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "blazing-xz") | .version')
+          if curl -sf -A "blazing-xz release workflow (https://github.com/$GITHUB_REPOSITORY)" \
+               "https://crates.io/api/v1/crates/blazing-xz/$version" > /dev/null; then
+            echo "blazing-xz $version is already on crates.io"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.exists.outputs.skip != 'true'
+        id: auth
+      - if: steps.exists.outputs.skip != 'true'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  release-assets:
+    name: attach the files to the GitHub release
+    if: github.event_name == 'release'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload the wheels and the sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+  check-pypi:
+    # After publishing: `pip install blazing-xz==<version>` from PyPI itself on each kind of
+    # machine, wheel only, then a decode. Retries while PyPI's mirrors catch up.
+    name: pip install from PyPI ${{ matrix.os }}
+    if: github.event_name == 'release'
+    needs: publish
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install from PyPI and decode
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="${TAG#v}"
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            python -m pip install --no-cache-dir --only-binary :all: "blazing-xz==$version" && break
+            [ "$attempt" = 10 ] && exit 1
+            sleep 30
+          done
+          python -c "
+          import lzma, blazing_xz
+          data = b'blazing-xz ' * 100_000
+          assert blazing_xz.decompress(lzma.compress(data)) == data
+          print('ok', blazing_xz.__version__, blazing_xz.__file__)"
