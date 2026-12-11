@@ -707,10 +707,17 @@ pub fn decode_lzma1(
     decode_padded::<&mut Lzma1, false, NoFar>(model, inp, limit, buf, span, pos_out, st, NoFar)
 }
 
+/// Matches at least this long are copied by [`copy_long`].
+const LONG_COPY: usize = 64;
+
 /// Copies a match of `len` bytes from `dist` back to `buf[p..]`. The caller has checked that
-/// the match lies inside the window: `1 <= dist <= p` and `p + len <= buf.len()`.
+/// the match lies inside the window: `1 <= dist <= p` and `p + len <= buf.len()`. Up to 31
+/// bytes after the match may be written too.
 #[inline(always)]
 fn copy_match(buf: &mut [u8], p: usize, dist: usize, len: usize) {
+    if len >= LONG_COPY && dist >= 32 && p + len + 32 <= buf.len() {
+        return copy_long(buf, p, dist, len);
+    }
     if dist >= 8 && p + len + 8 <= buf.len() {
         // Copy in 8-byte steps, possibly writing up to 7 bytes past the match. Those bytes
         // are not output yet, and `dist >= 8` means a step never reads what it writes.
@@ -729,9 +736,55 @@ fn copy_match(buf: &mut [u8], p: usize, dist: usize, len: usize) {
     } else if dist >= len {
         buf.copy_within(p - dist..p - dist + len, p);
     } else {
-        for i in p..p + len {
-            buf[i] = buf[i - dist];
+        copy_overlap(buf, p, dist, len);
+    }
+}
+
+/// [`copy_match`] for a long match from 32 bytes back or more, in 32-byte steps that may write
+/// up to 31 bytes past the match.
+#[inline(never)]
+fn copy_long(buf: &mut [u8], p: usize, dist: usize, len: usize) {
+    debug_assert!(dist >= 32 && dist <= p && p + len + 32 <= buf.len());
+    let mut done = 0;
+    while done < len {
+        // SAFETY: `32 <= dist <= p` and `p + len + 32 <= buf.len()`, so both 32 bytes are inside `buf`.
+        unsafe {
+            let base = buf.as_mut_ptr();
+            let block = base.add(p - dist + done).cast::<[u8; 32]>().read_unaligned();
+            base.add(p + done).cast::<[u8; 32]>().write_unaligned(block);
         }
+        done += 32;
+    }
+}
+
+/// [`copy_match`] for a match that overlaps its own output (`dist < len`). For `dist < 8` the
+/// repeated pattern is built once in a word and stored a word at a time.
+#[inline(never)]
+fn copy_overlap(buf: &mut [u8], p: usize, dist: usize, len: usize) {
+    if dist < 8 && p + len + 8 <= buf.len() {
+        debug_assert!(dist >= 1 && dist <= p);
+        // SAFETY: `dist <= p` and `p + len + 8 <= buf.len()`: the load and stores are inside `buf`.
+        unsafe {
+            let base = buf.as_mut_ptr();
+            let mut pattern = u64::from_le(base.add(p - dist).cast::<u64>().read_unaligned());
+            // Double the `dist` bytes until they fill the word; the period stays `dist`.
+            pattern &= !0u64 >> (64 - 8 * dist);
+            let mut have = dist;
+            while have < 8 {
+                pattern |= pattern << (8 * have);
+                have *= 2;
+            }
+            let step = 8 - 8 % dist;
+            let mut done = 0;
+            while done < len {
+                base.add(p + done).cast::<u64>().write_unaligned(pattern.to_le());
+                done += step;
+            }
+        }
+        return;
+    }
+    for i in p..p + len {
+        buf[i] = buf[i - dist];
     }
 }
 
