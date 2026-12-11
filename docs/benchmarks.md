@@ -48,6 +48,7 @@ decoder's state or dictionary.
 | Label | Kind | Compressed | Decompressed |
 |---|---|---:|---:|
 | `csv-388M` | CSV of random floating-point numbers; 1 MiB dictionary, almost no match farther back than 1 MiB | 388 MB | — |
+| `csv-synth` | generated CSV of random numbers with seven decimals, 2,000 per line, compressed as `xz --lzma2=preset=6,dict=1MiB` does (`benchmarks/corpus.py` writes it); stands in for `csv-388M` | 39 MB | 109 MB |
 | `tsv-2M` | tab-separated text table | 2 MB | 6 MB |
 | `tsv-57M` | tab-separated text table | 57 MB | 513 MB |
 | `tsv-100M` | tab-separated text table | 100 MB | 5,595 MB |
@@ -269,3 +270,6 @@ the 64-bit build: it has no vector routines, no page-moving window and half as m
   cannot run ahead of the wait.
 - **Files without far matches gain least.** `csv-388M` has almost no match farther back than
   1 MiB, so it does not benefit from the memory work, and its speed-up is the smallest.
+- **High-ratio files are bound by the range decoder too.** At 50:1 to 65:1 a symbol produces
+  about 85 bytes, yet about 80% of the time is still range decoding; the integrity check is
+  about 5% and copying a few percent.

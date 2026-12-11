@@ -54,6 +54,11 @@ worked and what did not. The test files are described in
   conditional moves, flag-to-register operations and branches. The range coder keeps them busy,
   so any extra work on them slows every bit.
 - **Far** means 1 MiB or more back in the window, usually outside the caches.
+- **`csv-synth`** is a generated CSV of random numbers that stands in for `csv-388M` in some
+  rows (see [benchmarks.md](benchmarks.md#test-files)); those rows name it.
+- **High-ratio files** are `tsv-100M`, `tsv-121M` and `tsv-716M`, which compress 50:1 to 65:1.
+  `tsv-716M` is always timed whole: its first 2 GiB compress 18:1 and are full of far matches,
+  the rest is not, and changes that gain on the start can lose on the whole file.
 
 <a id="what-worked"></a>
 
@@ -250,6 +255,10 @@ arithmetic decoders (video codecs, papers and their code).
 | Deferring every match, or every match from 64 KiB or 256 KiB back | `csv-388M` 0.89 to 0.98; TSV files noise (from 256 KiB on full files: 0.99 / 1.01 / 1.00) |
 | Deferred copy inlined at its call sites | `csv-388M` 0.94 to 0.98 |
 | Two pending matches instead of one | noise |
+| Up to 8 far matches pending without a shadow (also 2, 4, 16, 32), every line of a source prefetched when it is queued, and the literal after a far match reading its two bytes at the source without ending the wait | on top of the copy routines and the check in pieces: `tsv-121M` 1.025, `tsv-100M` 1.00, whole `tsv-716M` 0.98; `csv-synth` / `tsv-57M` / `tsv-210M` noise. Without the prefetch: nothing. Not worth its rules about which bytes are still pending |
+| A table of old literals keyed by output position, to give the two bytes after a far match without reading the far source | not built. Measured on six files: the source of a far match ends at an old literal for 4 to 29% of the literals that wait (5 to 38% at any old symbol start), whatever the distance; a table of at most 8 MiB answers 4 to 20% of them |
+| Long copy with AVX2, or from 16 or 32 bytes of length | noise |
+| Shadow forced on a high-ratio file | `tsv-100M` 0.86 to 0.88: the automatic rule creates it and drops it at the first review, rightly |
 | Copies in 16-byte or 32-byte steps | noise, or 0.91 on `tsv-210M` |
 | Pending-copy test removed (16 bytes copied either way) | 0.96 to 0.97 on the slice: an inline far load costs more than the 2,600 mispredictions per chunk it removes |
 | Prefetch variants: rep1 to rep3 sources (as soon as `is_rep` is known), the line after a source, on deferral, 16 or 48 bytes after a far source's end (for the rep that continues it), three lines, cache hints T1 / T2 / NTA, plain loads | 0.96 to 1.02. The two prefetches in place cover both bytes needed after a far match 99% of the time |
@@ -336,6 +345,8 @@ of the time.
 | Removing the remaining bounds checks; `#[cold]` error paths | noise |
 | Pre-faulting or reusing the window | at most 0.5%; not built |
 | A separate simple LZMA1 decoder, or delegating legacy formats to `xz-native` | not built: either would be at or below `xz-native`'s speed |
+| Start-up of a decode of a file of megabytes | nothing to gain: 0.1 ms whatever the dictionary; a 6 MiB file takes 45 ms, proportional to its size |
+| Near copies written to avoid a load over a fresh, narrower store | not built: copies from 8 to 63 bytes back are 0 to 2.6% of copied bytes |
 
 <a id="failed-build"></a>
 
@@ -461,6 +472,10 @@ produces it.
 |---|---|
 | Where the decoder stands against assembly-class decoders | liblzma's x86-64 assembly decoder takes 1.10 / 1.20 / 1.28 times as long, its plain C 1.37 / 1.64 / 1.76, 7-Zip's C 1.37 / 1.40 / 1.40. 7-Zip's hand-written x64 assembly decoder, a possible single-core reference, could not be built here |
 | A chunk of `tsv-3.4G` | 64 KiB compressed, about 275 KiB out, 1.465 ms: 460,000 modelled bits, 41,000 symbols, 14,100 far matches, 11,700 direct-bit divisions. About 17 cycles per modelled bit, against 6 for the chain |
+| A chunk of a high-ratio file (`tsv-100M`) | 2 MiB out for 38 KiB in; 83 output bytes per symbol; 60% of matches have the longest length, 273; 72% of copied bytes come from 1 MiB or more back |
+| Where the time goes on a high-ratio file (`tsv-100M`, first 3 GiB) | decode loop 94%, CRC64 5.5%, window slides 0.2%, shadow and hand-off under 0.1%. Decoding each chunk again at once takes 0.93 to 0.94, so all memory waits are 6 to 7%. About 80% is the range decoder, at about 14 cycles per modelled bit: such files are bound by the range decoder too |
+| Eight classes of files side by side (float CSV, text tables, numeric tables, SD-format text, high-ratio tables) | all use `lc=3, lp=0, pb=2`, one block, one dictionary reset. 2.7 to 3.3 ns per modelled bit everywhere (2.2 on `csv-synth`); modelled bits, far reads and output bytes explain each file's time within 6%, so no class has a hot path of its own. Work per output byte is 1 to 2% of the time on ordinary files, 8 to 11% on high-ratio files |
+| CRC64 speed by where the data are | 73 GiB/s from the two nearest caches, 57 from the third, 23 from memory (the implementation folds with 256-bit carry-less multiplies) |
 | Sampling profile of the first 3 GiB of `tsv-3.4G` | 18.9% of samples on the store of the far copy (the wait for the source), 6.0% in the direct-bit division, 6.0% in normalisation |
 | Memory bound: the same chunks decoded again at once, sources still in cache | time 0.76 for `tsv-3.4G`, 0.77 for `tsv-210M`, 0.89 for `tsv-57M`, 0.94 for `csv-388M` (that 6% is the trained branch predictor) |
 | Bound: no window access at all (context bytes replayed from a recording) | 1.04 / 1.35 / 1.50 |
