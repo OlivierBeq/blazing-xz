@@ -583,7 +583,30 @@ pub fn decode_chunk_in(
     span: Span,
 ) -> Result<()> {
     let mut pos = span.start;
-    decode_inner(model, input, payload_len.min(input.len()), buf, span, &mut pos)
+    decode_inner(model, input, payload_len.min(input.len()), buf, span, &mut pos, None)
+}
+
+/// Shows a chunk's output to `sink` while it is decoded, every `size` bytes or a little more,
+/// while the bytes are still in cache.
+pub struct Pieces<'a> {
+    pub size: usize,
+    /// Index in the window of the first output byte not given to `sink` yet.
+    pub handed: usize,
+    pub sink: &'a mut dyn FnMut(&[u8]),
+}
+
+/// As [`decode_chunk_in`], showing the output to `pieces.sink` in pieces. On a corrupt chunk
+/// the sink may have seen wrong bytes.
+pub fn decode_chunk_in_pieces(
+    model: &mut Model,
+    input: &[u8],
+    payload_len: usize,
+    buf: &mut [u8],
+    span: Span,
+    pieces: &mut Pieces<'_>,
+) -> Result<()> {
+    let mut pos = span.start;
+    decode_inner(model, input, payload_len.min(input.len()), buf, span, &mut pos, Some(pieces))
 }
 
 fn decode_inner(
@@ -593,6 +616,7 @@ fn decode_inner(
     buf: &mut [u8],
     span: Span,
     pos_out: &mut usize,
+    pieces: Option<&mut Pieces<'_>>,
 ) -> Result<()> {
     if payload_len < 5 {
         return Err(Error::Corrupt("LZMA chunk shorter than the range coder header"));
@@ -607,9 +631,14 @@ fn decode_inner(
     if input.len() >= payload_len + INPUT_PAD {
         // The usual `lc/lp/pb` get a copy of the decoder with those values as constants.
         if (model.lc, model.lp_mask, model.pos_mask) == (3, 0, 3) {
-            return decode_padded::<Chunk, true, NoFar>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar);
+            // A separate copy of the loop for pieces, so whole chunks keep one without stops.
+            if pieces.is_some() {
+                return decode_padded::<Chunk, true, NoFar, true>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar, pieces);
+            }
+            return decode_padded::<Chunk, true, NoFar, false>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar, None);
         }
-        return decode_padded::<Chunk, false, NoFar>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar);
+        // Other settings are decoded whole, without calling the sink.
+        return decode_padded::<Chunk, false, NoFar, false>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar, None);
     }
     thread_local! {
         static PADDED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -619,7 +648,7 @@ fn decode_inner(
         padded.clear();
         padded.extend_from_slice(&input[..payload_len]);
         padded.resize(payload_len + INPUT_PAD, 0);
-        decode_padded::<Chunk, false, NoFar>(model, &padded, payload_len, buf, span, pos_out, Chunk, NoFar)
+        decode_padded::<Chunk, false, NoFar, false>(model, &padded, payload_len, buf, span, pos_out, Chunk, NoFar, None)
     })
 }
 
@@ -702,9 +731,9 @@ pub fn decode_lzma1(
     }
     assert!(inp.len() >= limit + INPUT_PAD && st.pend == 0 && !st.eos);
     if (model.lc, model.lp_mask, model.pos_mask) == (3, 0, 3) {
-        return decode_padded::<&mut Lzma1, true, NoFar>(model, inp, limit, buf, span, pos_out, st, NoFar);
+        return decode_padded::<&mut Lzma1, true, NoFar, false>(model, inp, limit, buf, span, pos_out, st, NoFar, None);
     }
-    decode_padded::<&mut Lzma1, false, NoFar>(model, inp, limit, buf, span, pos_out, st, NoFar)
+    decode_padded::<&mut Lzma1, false, NoFar, false>(model, inp, limit, buf, span, pos_out, st, NoFar, None)
 }
 
 /// Matches at least this long are copied by [`copy_long`].
@@ -809,7 +838,7 @@ fn copy_pending(buf: &mut [u8], p: usize, dist: usize, len: usize) {
 /// allocation of this large function depends on its surroundings).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc>(
+fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc, const PIECED: bool>(
     model: &mut Model,
     inp: &[u8],
     payload_len: usize,
@@ -818,8 +847,16 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc>(
     pos_out: &mut usize,
     mut x: X,
     mut far: F,
+    mut pieces: Option<&mut Pieces<'_>>,
 ) -> Result<()> {
     let end = span.start + span.len;
+    // Where the symbol loop stops to hand a piece over (the chunk's end without pieces).
+    let mut soft_end = end;
+    if PIECED && !X::L1 {
+        if let Some(p) = pieces.as_deref() {
+            soft_end = end.min(span.start + p.size);
+        }
+    }
     // With a shadow (`F::ON`): its first byte, and the distance from which sources are read
     // from it.
     let (sh_ptr, far_min, sh_off, sh_mask) = far.view();
@@ -883,275 +920,292 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc>(
         }};
     }
 
-    'symbol: while pos < end {
-        if rc.ptr > rc.end {
-            if X::L1 {
-                // The piece of input is used up: stop between two symbols.
-                break 'symbol;
-            }
-            fail!("chunk compressed size differs from the data consumed");
-        }
-        let mut out = (pos - span.start) as u32;
-        let mut position = span.position.wrapping_add(out);
-        let mut pos_state = (position & pos_mask) as usize;
-
-        if rc.bit(probs, IS_MATCH + state * POS_STATES + pos_state) == 0 {
-            let ctx = ((position & lp_mask) << lc) + (prev >> (8 - lc));
-            let mut base = LITERAL + LIT_CODER * ctx as usize;
-            let next_pos_ctx = (position.wrapping_add(1) & lp_mask) << lc;
-            // The first literal of a run. `next_base` and `next_root` are the coder and root
-            // counter of a literal that may follow it.
-            let (mut byte, mut next_base, mut next_root);
-            if state < LIT_STATES {
-                // SAFETY: the assertion before the loop.
-                unsafe {
-                    let root = *probs.get_unchecked(base + 1) as u32;
-                    (byte, next_base, next_root) = rc.literal(probs.as_mut_ptr(), base, root, next_pos_ctx, lc);
-                }
-            } else {
-                if pend_len != 0 {
-                    // This literal needs the pending bytes: the last one is its context and
-                    // the one after the source is its match byte (`pend_dist` is `rep0 + 1`).
-                    let pair = if F::ON {
-                        // Copy and pair from the shadow if the source is far.
-                        far.flush(buf, pos - pend_len, pend_dist, pend_len)
-                    } else {
-                        copy_pending(buf, pos - pend_len, pend_dist, pend_len);
-                        // SAFETY: as for the load after a copy below.
-                        u16::from_le(unsafe { buf.as_ptr().add(pos - pend_dist - 1).cast::<u16>().read_unaligned() }) as u32
-                    };
-                    pend_len = 0;
-                    prev = pair & 0xFF;
-                    mb = pair >> 8;
-                    let ctx = ((position & lp_mask) << lc) + (prev >> (8 - lc));
-                    base = LITERAL + LIT_CODER * ctx as usize;
-                }
-                if rep0 as usize >= (pos - lo).min(span.dict_size) {
-                    fail!("match distance beyond the dictionary");
-                }
-                let match_byte = mb as usize;
-                // Matched literal: while the decoded bits equal the match byte's bits
-                // (`matching` is 0xFFFF), the counter is chosen by the next match bit; after
-                // the first difference it is a plain literal tree. Both possible next
-                // counters are loaded before the current bit is known. Their indices are
-                // `2 * sym (+ 1)` plus a term that is zero once the match is broken and is
-                // otherwise known from the match byte alone (read from `MATCHED`), so they
-                // are one AND and one ADD away from the previous bit: the loads must not
-                // delay the next step.
-                //
-                // SAFETY (all accesses below): a counter that is used has index
-                // `base + 0x100 + match bit + sym` or `base + sym` with `sym <= 0xFF`, below
-                // `base + 0x300`. The preloads of the last step use `sym <= 0x1FF`, so they
-                // stay below `base + 0x400`, inside `probs` by the assertion before the loop.
-                let mut sym = 1usize;
-                unsafe {
-                    let node = probs.as_mut_ptr().add(base);
-                    let mut matching = 0xFFFFusize;
-                    let mut idx = 0x101 + ((match_byte >> 7) << 8);
-                    let mut pv = *node.add(idx) as u32;
-                    // SAFETY: `match_byte` is a byte, and a row has 24 entries.
-                    let row = MATCHED.as_ptr().add(match_byte & 0xFF).cast::<u16>();
-                    for k in 0..8usize {
-                        let i0 = 2 * sym + (matching & *row.add(k) as usize);
-                        let i1 = 2 * sym + 1 + (matching & *row.add(8 + k) as usize);
-                        // 0xFFFF if this bit of the match byte is 0.
-                        let zero = *row.add(16 + k) as usize;
-                        let c0 = *node.add(i0) as u32;
-                        let c1 = *node.add(i1) as u32;
-                        rc.normalize();
-                        let bound = (rc.range >> 11) * pv;
-                        let one = rc.code >= bound;
-                        rc.range = select_unpredictable(one, rc.range.wrapping_sub(bound), bound);
-                        rc.code = select_unpredictable(one, rc.code.wrapping_sub(bound), rc.code);
-                        *node.add(idx) = next_prob(pv, one) as u16;
-                        sym = 2 * sym + one as usize;
-                        matching = select_unpredictable(one, matching & !zero, matching & zero);
-                        idx = select_unpredictable(one, i1, i0);
-                        pv = select_unpredictable(one, c1, c0);
-                    }
-                }
-                byte = sym as u32;
-                next_base = LITERAL + LIT_CODER * (next_pos_ctx + ((byte & 0xFF) >> (8 - lc))) as usize;
-                // SAFETY: the assertion before the loop.
-                next_root = unsafe { *probs.get_unchecked(next_base + 1) } as u32;
-            }
-            // The rest of the run: every further literal is a plain one (the state after a
-            // literal is below `LIT_STATES`) whose root counter is loaded already.
-            loop {
-                // SAFETY: `pos < end <= buf.len()`.
-                unsafe { *buf.get_unchecked_mut(pos) = byte as u8 };
-                // `prev` is not updated: a run ends in a match or the end of the chunk, and
-                // every match sets it.
-                pos += 1;
-                state = AFTER_LITERAL[state] as usize;
-                if pos >= end {
+    // One turn per piece of the output (see `Pieces`); a single turn without pieces.
+    loop {
+        'symbol: while pos < soft_end {
+            if rc.ptr > rc.end {
+                if X::L1 {
+                    // The piece of input is used up: stop between two symbols.
                     break 'symbol;
                 }
-                if rc.ptr > rc.end {
-                    if X::L1 {
-                        break 'symbol;
-                    }
-                    fail!("chunk compressed size differs from the data consumed");
-                }
-                out = (pos - span.start) as u32;
-                position = span.position.wrapping_add(out);
-                pos_state = (position & pos_mask) as usize;
-                if rc.bit(probs, IS_MATCH + state * POS_STATES + pos_state) != 0 {
-                    break;
-                }
-                let next_pos_ctx = (position.wrapping_add(1) & lp_mask) << lc;
-                // SAFETY: the assertion before the loop.
-                (byte, next_base, next_root) = unsafe { rc.literal(probs.as_mut_ptr(), next_base, next_root, next_pos_ctx, lc) };
+                fail!("chunk compressed size differs from the data consumed");
             }
-        }
+            let mut out = (pos - span.start) as u32;
+            let mut position = span.position.wrapping_add(out);
+            let mut pos_state = (position & pos_mask) as usize;
 
-        let len;
-        if rc.bit(probs, IS_REP + state) == 0 {
-            rep3 = rep2;
-            rep2 = rep1;
-            rep1 = rep0;
-            len = rc.len(probs, MATCH_LEN, pos_state, LEN_SEL_MATCH);
-            state = if state < LIT_STATES { 7 } else { 10 };
-            let dist_state = (len - 2).min(3);
-            let slot = rc.tree(probs, DIST_SLOT + dist_state * 64, 6, K_SLOT) - 64;
-            if slot < 4 {
-                rep0 = slot;
-            } else {
-                let limit = (slot >> 1) - 1;
-                rep0 = 2 + (slot & 1);
-                if slot < 14 {
-                    rep0 <<= limit;
-                    let base = DIST_SPECIAL + rep0 as usize - slot as usize - 1;
-                    rc.tree_rev(probs, base, limit, &mut rep0);
+            if rc.bit(probs, IS_MATCH + state * POS_STATES + pos_state) == 0 {
+                let ctx = ((position & lp_mask) << lc) + (prev >> (8 - lc));
+                let mut base = LITERAL + LIT_CODER * ctx as usize;
+                let next_pos_ctx = (position.wrapping_add(1) & lp_mask) << lc;
+                // The first literal of a run. `next_base` and `next_root` are the coder and root
+                // counter of a literal that may follow it.
+                let (mut byte, mut next_base, mut next_root);
+                if state < LIT_STATES {
+                    // SAFETY: the assertion before the loop.
+                    unsafe {
+                        let root = *probs.get_unchecked(base + 1) as u32;
+                        (byte, next_base, next_root) = rc.literal(probs.as_mut_ptr(), base, root, next_pos_ctx, lc);
+                    }
                 } else {
-                    rep0 = rc.direct(rep0, limit - 4) << 4;
-                    // The distance is now known up to its low four bits, which take a
-                    // while longer to decode. Far match sources are often not in cache, and
-                    // the symbol after the match usually needs the copied bytes, so start
-                    // fetching now: the line where the source starts and the line with the
-                    // byte after its end.
-                    if F::ON {
-                        // The same two lines, in the shadow if the source will be read
-                        // there (16 positions are 8 bytes; the shadow is a ring).
-                        let q = pos.wrapping_sub(rep0 as usize + 16);
-                        let in_shadow = rep0 as usize >= far_min;
-                        let r = q.wrapping_add(sh_off) & sh_mask;
-                        let first = select_unpredictable(in_shadow, sh_ptr.wrapping_add(r >> 1), buf.as_ptr().wrapping_add(q));
-                        prefetch(first);
-                        prefetch(first.wrapping_add(select_unpredictable(in_shadow, (16 + len) >> 1, 15 + len)));
-                    } else {
-                        let first = buf.as_ptr().wrapping_add(pos).wrapping_sub(rep0 as usize + 16);
-                        prefetch(first);
-                        prefetch(first.wrapping_add(15 + len));
-                    }
-                    rc.tree_rev(probs, DIST_ALIGN, 4, &mut rep0);
-                    if X::L1 && rep0 == u32::MAX {
-                        // End marker. No valid distance is this large, and only this branch
-                        // can produce it. Nothing is output; the model is not used again.
-                        x.l1().eos = true;
-                        break 'symbol;
-                    }
-                }
-            }
-        } else {
-            if rc.bit(probs, IS_REP0 + state) == 0 {
-                if rc.bit(probs, IS_REP0_LONG + state * POS_STATES + pos_state) == 0 {
-                    // Short rep: one byte from distance rep0.
                     if pend_len != 0 {
-                        if F::ON {
-                            far.flush(buf, pos - pend_len, pend_dist, pend_len);
+                        // This literal needs the pending bytes: the last one is its context and
+                        // the one after the source is its match byte (`pend_dist` is `rep0 + 1`).
+                        let pair = if F::ON {
+                            // Copy and pair from the shadow if the source is far.
+                            far.flush(buf, pos - pend_len, pend_dist, pend_len)
                         } else {
                             copy_pending(buf, pos - pend_len, pend_dist, pend_len);
-                        }
+                            // SAFETY: as for the load after a copy below.
+                            u16::from_le(unsafe { buf.as_ptr().add(pos - pend_dist - 1).cast::<u16>().read_unaligned() }) as u32
+                        };
                         pend_len = 0;
+                        prev = pair & 0xFF;
+                        mb = pair >> 8;
+                        let ctx = ((position & lp_mask) << lc) + (prev >> (8 - lc));
+                        base = LITERAL + LIT_CODER * ctx as usize;
                     }
                     if rep0 as usize >= (pos - lo).min(span.dict_size) {
                         fail!("match distance beyond the dictionary");
                     }
-                    if F::ON && rep0 as usize + 1 >= far_min {
-                        // A far source: the byte and the one after it from the shadow.
-                        let pair = far.short_rep(buf, pos, rep0 as usize + 1);
-                        prev = pair & 0xFF;
-                        mb = pair >> 8;
-                        pos += 1;
-                    } else {
-                        let b = buf[pos - rep0 as usize - 1];
-                        buf[pos] = b;
-                        prev = b as u32;
-                        pos += 1;
-                        mb = buf[pos - rep0 as usize - 1] as u32;
+                    let match_byte = mb as usize;
+                    // Matched literal: while the decoded bits equal the match byte's bits
+                    // (`matching` is 0xFFFF), the counter is chosen by the next match bit; after
+                    // the first difference it is a plain literal tree. Both possible next
+                    // counters are loaded before the current bit is known. Their indices are
+                    // `2 * sym (+ 1)` plus a term that is zero once the match is broken and is
+                    // otherwise known from the match byte alone (read from `MATCHED`), so they
+                    // are one AND and one ADD away from the previous bit: the loads must not
+                    // delay the next step.
+                    //
+                    // SAFETY (all accesses below): a counter that is used has index
+                    // `base + 0x100 + match bit + sym` or `base + sym` with `sym <= 0xFF`, below
+                    // `base + 0x300`. The preloads of the last step use `sym <= 0x1FF`, so they
+                    // stay below `base + 0x400`, inside `probs` by the assertion before the loop.
+                    let mut sym = 1usize;
+                    unsafe {
+                        let node = probs.as_mut_ptr().add(base);
+                        let mut matching = 0xFFFFusize;
+                        let mut idx = 0x101 + ((match_byte >> 7) << 8);
+                        let mut pv = *node.add(idx) as u32;
+                        // SAFETY: `match_byte` is a byte, and a row has 24 entries.
+                        let row = MATCHED.as_ptr().add(match_byte & 0xFF).cast::<u16>();
+                        for k in 0..8usize {
+                            let i0 = 2 * sym + (matching & *row.add(k) as usize);
+                            let i1 = 2 * sym + 1 + (matching & *row.add(8 + k) as usize);
+                            // 0xFFFF if this bit of the match byte is 0.
+                            let zero = *row.add(16 + k) as usize;
+                            let c0 = *node.add(i0) as u32;
+                            let c1 = *node.add(i1) as u32;
+                            rc.normalize();
+                            let bound = (rc.range >> 11) * pv;
+                            let one = rc.code >= bound;
+                            rc.range = select_unpredictable(one, rc.range.wrapping_sub(bound), bound);
+                            rc.code = select_unpredictable(one, rc.code.wrapping_sub(bound), rc.code);
+                            *node.add(idx) = next_prob(pv, one) as u16;
+                            sym = 2 * sym + one as usize;
+                            matching = select_unpredictable(one, matching & !zero, matching & zero);
+                            idx = select_unpredictable(one, i1, i0);
+                            pv = select_unpredictable(one, c1, c0);
+                        }
                     }
-                    state = if state < LIT_STATES { 9 } else { 11 };
-                    continue;
+                    byte = sym as u32;
+                    next_base = LITERAL + LIT_CODER * (next_pos_ctx + ((byte & 0xFF) >> (8 - lc))) as usize;
+                    // SAFETY: the assertion before the loop.
+                    next_root = unsafe { *probs.get_unchecked(next_base + 1) } as u32;
+                }
+                // The rest of the run: every further literal is a plain one (the state after a
+                // literal is below `LIT_STATES`) whose root counter is loaded already.
+                loop {
+                    // SAFETY: `pos < end <= buf.len()`.
+                    unsafe { *buf.get_unchecked_mut(pos) = byte as u8 };
+                    // `prev` is not updated: a run ends in a match or the end of the chunk, and
+                    // every match sets it.
+                    pos += 1;
+                    state = AFTER_LITERAL[state] as usize;
+                    if pos >= end {
+                        break 'symbol;
+                    }
+                    if rc.ptr > rc.end {
+                        if X::L1 {
+                            break 'symbol;
+                        }
+                        fail!("chunk compressed size differs from the data consumed");
+                    }
+                    out = (pos - span.start) as u32;
+                    position = span.position.wrapping_add(out);
+                    pos_state = (position & pos_mask) as usize;
+                    if rc.bit(probs, IS_MATCH + state * POS_STATES + pos_state) != 0 {
+                        break;
+                    }
+                    let next_pos_ctx = (position.wrapping_add(1) & lp_mask) << lc;
+                    // SAFETY: the assertion before the loop.
+                    (byte, next_base, next_root) = unsafe { rc.literal(probs.as_mut_ptr(), next_base, next_root, next_pos_ctx, lc) };
+                }
+            }
+
+            let len;
+            if rc.bit(probs, IS_REP + state) == 0 {
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = rep0;
+                len = rc.len(probs, MATCH_LEN, pos_state, LEN_SEL_MATCH);
+                state = if state < LIT_STATES { 7 } else { 10 };
+                let dist_state = (len - 2).min(3);
+                let slot = rc.tree(probs, DIST_SLOT + dist_state * 64, 6, K_SLOT) - 64;
+                if slot < 4 {
+                    rep0 = slot;
+                } else {
+                    let limit = (slot >> 1) - 1;
+                    rep0 = 2 + (slot & 1);
+                    if slot < 14 {
+                        rep0 <<= limit;
+                        let base = DIST_SPECIAL + rep0 as usize - slot as usize - 1;
+                        rc.tree_rev(probs, base, limit, &mut rep0);
+                    } else {
+                        rep0 = rc.direct(rep0, limit - 4) << 4;
+                        // The distance is now known up to its low four bits, which take a
+                        // while longer to decode. Far match sources are often not in cache, and
+                        // the symbol after the match usually needs the copied bytes, so start
+                        // fetching now: the line where the source starts and the line with the
+                        // byte after its end.
+                        if F::ON {
+                            // The same two lines, in the shadow if the source will be read
+                            // there (16 positions are 8 bytes; the shadow is a ring).
+                            let q = pos.wrapping_sub(rep0 as usize + 16);
+                            let in_shadow = rep0 as usize >= far_min;
+                            let r = q.wrapping_add(sh_off) & sh_mask;
+                            let first = select_unpredictable(in_shadow, sh_ptr.wrapping_add(r >> 1), buf.as_ptr().wrapping_add(q));
+                            prefetch(first);
+                            prefetch(first.wrapping_add(select_unpredictable(in_shadow, (16 + len) >> 1, 15 + len)));
+                        } else {
+                            let first = buf.as_ptr().wrapping_add(pos).wrapping_sub(rep0 as usize + 16);
+                            prefetch(first);
+                            prefetch(first.wrapping_add(15 + len));
+                        }
+                        rc.tree_rev(probs, DIST_ALIGN, 4, &mut rep0);
+                        if X::L1 && rep0 == u32::MAX {
+                            // End marker. No valid distance is this large, and only this branch
+                            // can produce it. Nothing is output; the model is not used again.
+                            x.l1().eos = true;
+                            break 'symbol;
+                        }
+                    }
                 }
             } else {
-                let dist;
-                if rc.bit(probs, IS_REP1 + state) == 0 {
-                    dist = rep1;
-                } else {
-                    if rc.bit(probs, IS_REP2 + state) == 0 {
-                        dist = rep2;
-                    } else {
-                        dist = rep3;
-                        rep3 = rep2;
+                if rc.bit(probs, IS_REP0 + state) == 0 {
+                    if rc.bit(probs, IS_REP0_LONG + state * POS_STATES + pos_state) == 0 {
+                        // Short rep: one byte from distance rep0.
+                        if pend_len != 0 {
+                            if F::ON {
+                                far.flush(buf, pos - pend_len, pend_dist, pend_len);
+                            } else {
+                                copy_pending(buf, pos - pend_len, pend_dist, pend_len);
+                            }
+                            pend_len = 0;
+                        }
+                        if rep0 as usize >= (pos - lo).min(span.dict_size) {
+                            fail!("match distance beyond the dictionary");
+                        }
+                        if F::ON && rep0 as usize + 1 >= far_min {
+                            // A far source: the byte and the one after it from the shadow.
+                            let pair = far.short_rep(buf, pos, rep0 as usize + 1);
+                            prev = pair & 0xFF;
+                            mb = pair >> 8;
+                            pos += 1;
+                        } else {
+                            let b = buf[pos - rep0 as usize - 1];
+                            buf[pos] = b;
+                            prev = b as u32;
+                            pos += 1;
+                            mb = buf[pos - rep0 as usize - 1] as u32;
+                        }
+                        state = if state < LIT_STATES { 9 } else { 11 };
+                        continue;
                     }
-                    rep2 = rep1;
+                } else {
+                    let dist;
+                    if rc.bit(probs, IS_REP1 + state) == 0 {
+                        dist = rep1;
+                    } else {
+                        if rc.bit(probs, IS_REP2 + state) == 0 {
+                            dist = rep2;
+                        } else {
+                            dist = rep3;
+                            rep3 = rep2;
+                        }
+                        rep2 = rep1;
+                    }
+                    rep1 = rep0;
+                    rep0 = dist;
                 }
-                rep1 = rep0;
-                rep0 = dist;
+                state = if state < LIT_STATES { 8 } else { 11 };
+                len = rc.len(probs, REP_LEN, pos_state, LEN_SEL_REP);
             }
-            state = if state < LIT_STATES { 8 } else { 11 };
-            len = rc.len(probs, REP_LEN, pos_state, LEN_SEL_REP);
+
+            if rep0 as usize >= (pos - lo).min(span.dict_size) {
+                fail!("match distance beyond the dictionary");
+            }
+            let mut len = len;
+            if len > end - pos {
+                if !X::L1 {
+                    fail!("match runs past the end of the chunk");
+                }
+                // The match straddles the end of the piece: the part that fits is copied here,
+                // the caller copies the rest (from distance `rep0`) before the next piece.
+                x.l1().pend = len - (end - pos);
+                len = end - pos;
+            }
+            let dist = rep0 as usize + 1;
+            if pend_len != 0 {
+                // The previous match is still pending and this one is decoded: copy it now.
+                if F::ON {
+                    far.flush(buf, pos - pend_len, pend_dist, pend_len);
+                } else {
+                    copy_pending(buf, pos - pend_len, pend_dist, pend_len);
+                }
+                pend_len = 0;
+            }
+            if dist >= defer_min {
+                // `prev` and `mb` are read when the copy is made, if a literal needs them.
+                pend_len = len;
+                pend_dist = dist;
+                pos += len;
+                continue;
+            }
+            copy_match(buf, pos, dist, len);
+            pos += len;
+            // The last byte copied equals the byte `dist` before it, and the byte after that one
+            // is the match byte of a literal that may follow: one load from the source gives
+            // both, without waiting for the copy's stores to be read back.
+            // SAFETY: the copy began at `pos - len`, where `dist <= pos - len - lo`, so
+            // `pos - dist - 1 >= len - 1 >= 0`; the second byte is at `pos - dist < pos`.
+            let pair = u16::from_le(unsafe { buf.as_ptr().add(pos - dist - 1).cast::<u16>().read_unaligned() }) as u32;
+            prev = pair & 0xFF;
+            mb = pair >> 8;
         }
 
-        if rep0 as usize >= (pos - lo).min(span.dict_size) {
-            fail!("match distance beyond the dictionary");
-        }
-        let mut len = len;
-        if len > end - pos {
-            if !X::L1 {
-                fail!("match runs past the end of the chunk");
-            }
-            // The match straddles the end of the piece: the part that fits is copied here,
-            // the caller copies the rest (from distance `rep0`) before the next piece.
-            x.l1().pend = len - (end - pos);
-            len = end - pos;
-        }
-        let dist = rep0 as usize + 1;
+        // Every pending copy is made at the end of a piece and of the chunk.
         if pend_len != 0 {
-            // The previous match is still pending and this one is decoded: copy it now.
-            if F::ON {
-                far.flush(buf, pos - pend_len, pend_dist, pend_len);
+            let pair = if F::ON {
+                far.flush(buf, pos - pend_len, pend_dist, pend_len)
             } else {
                 copy_pending(buf, pos - pend_len, pend_dist, pend_len);
-            }
+                // SAFETY: as for the load after a copy in the loop.
+                u16::from_le(unsafe { buf.as_ptr().add(pos - pend_dist - 1).cast::<u16>().read_unaligned() }) as u32
+            };
             pend_len = 0;
+            prev = pair & 0xFF;
+            mb = pair >> 8;
         }
-        if dist >= defer_min {
-            // `prev` and `mb` are read when the copy is made, if a literal needs them.
-            pend_len = len;
-            pend_dist = dist;
-            pos += len;
-            continue;
+        if !PIECED || X::L1 || pos >= end {
+            break;
         }
-        copy_match(buf, pos, dist, len);
-        pos += len;
-        // The last byte copied equals the byte `dist` before it, and the byte after that one
-        // is the match byte of a literal that may follow: one load from the source gives
-        // both, without waiting for the copy's stores to be read back.
-        // SAFETY: the copy began at `pos - len`, where `dist <= pos - len - lo`, so
-        // `pos - dist - 1 >= len - 1 >= 0`; the second byte is at `pos - dist < pos`.
-        let pair = u16::from_le(unsafe { buf.as_ptr().add(pos - dist - 1).cast::<u16>().read_unaligned() }) as u32;
-        prev = pair & 0xFF;
-        mb = pair >> 8;
-    }
-
-    if pend_len != 0 {
-        if F::ON {
-            far.flush(buf, pos - pend_len, pend_dist, pend_len);
-        } else {
-            copy_pending(buf, pos - pend_len, pend_dist, pend_len);
-        }
+        // The end of a piece: its bytes are final.
+        let Some(p) = pieces.as_deref_mut() else { break };
+        (p.sink)(&buf[p.handed..pos]);
+        p.handed = pos;
+        soft_end = end.min(pos + p.size);
     }
     *pos_out = pos;
     if X::L1 {
@@ -1200,6 +1254,27 @@ mod tests {
         // Values no valid model holds stay inside the table.
         for p in [2048u32, 4095, 65535] {
             let _ = (next_prob(p, false), next_prob(p, true));
+        }
+    }
+
+    /// Every form of the match copy must give what a byte-by-byte copy gives.
+    #[test]
+    fn copies_match_the_byte_loop() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        for room in [0usize, 3, 8, 31, 32, 40] {
+            for dist in 1..=40usize {
+                for len in 1..=300usize {
+                    let p = 48 + len % 5;
+                    let mut got = vec![0u8; p + len + room];
+                    rng.fill(&mut got[..]);
+                    let mut want = got.clone();
+                    for i in p..p + len {
+                        want[i] = want[i - dist];
+                    }
+                    copy_match(&mut got, p, dist, len);
+                    assert_eq!(got[..p + len], want[..p + len], "dist {dist} len {len} room {room}");
+                }
+            }
         }
     }
 

@@ -131,6 +131,7 @@ below handles.
 | `Reader` runs the decoder on its own thread, handing over buffers of about 1 MiB; the spent buffers come back for reuse | 0.5 to 3% behind the push interface, 1.09 / 1.19 / 1.48 against `xz-native` |
 | `Reader` takes ownership of the buffers of a streamed parallel task instead of copying them, and gives a spent one back | 1 to 2% behind one thread, where a copy cost 23% |
 | A non-generic entry point, so the hot loop is always compiled with this crate's settings | no change for callers built at `opt-level 3`; protects callers built lower |
+| Integrity check of a chunk above 384 KiB of output computed in pieces of 256 KiB while it is decoded (the loop stops between two symbols and hands the finished bytes to the check), in a copy of the loop of its own; the consumer still gets a chunk only once it has decoded without error. A high-ratio chunk holds 2 MiB, the size of the core's second-level cache, so a check after the decode fetches most of it from further away | about 1.03 on each high-ratio file: the check of 3 GiB of `tsv-100M` takes 0.042 s instead of 0.096 s. Piece sizes from 64 to 512 KiB are equal |
 
 <a id="worked-several-cores"></a>
 

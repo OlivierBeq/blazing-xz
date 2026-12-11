@@ -518,10 +518,10 @@ impl FarSrc for &mut Far<'_> {
     }
 }
 
-/// Decodes one LZMA2 chunk as `decode_chunk_in` does, reading far match sources from the
-/// shadow. The model must be `lc = 3, lp = 0, pb = 2`, `input` must hold `INPUT_PAD` bytes
-/// after the payload, and the shadow must hold the window positions before `span.start` as
-/// far back as the dictionary reaches.
+/// Decodes one LZMA2 chunk as `decode_chunk_in` (or `decode_chunk_in_pieces`) does, reading
+/// far match sources from the shadow. The model must be `lc = 3, lp = 0, pb = 2`, `input` must
+/// hold `INPUT_PAD` bytes after the payload, and the shadow must hold the window positions
+/// before `span.start` as far back as the dictionary reaches.
 pub fn decode_chunk_far(
     model: &mut Model,
     input: &[u8],
@@ -529,6 +529,7 @@ pub fn decode_chunk_far(
     buf: &mut [u8],
     span: Span,
     far: &mut Far<'_>,
+    pieces: Option<&mut Pieces<'_>>,
 ) -> Result<()> {
     assert!(model.is_lc3_lp0_pb2() && input.len() >= payload_len + INPUT_PAD);
     if payload_len < 5 {
@@ -547,7 +548,11 @@ pub fn decode_chunk_far(
     let asked = far.min_dist;
     far.min_dist = asked.max(span.len + 1);
     let mut pos = span.start;
-    let res = decode_padded::<Chunk, true, &mut Far<'_>>(model, input, payload_len, buf, span, &mut pos, Chunk, far);
+    let res = if pieces.is_some() {
+        decode_padded::<Chunk, true, &mut Far<'_>, true>(model, input, payload_len, buf, span, &mut pos, Chunk, far, pieces)
+    } else {
+        decode_padded::<Chunk, true, &mut Far<'_>, false>(model, input, payload_len, buf, span, &mut pos, Chunk, far, None)
+    };
     far.min_dist = asked;
     res
 }

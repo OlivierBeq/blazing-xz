@@ -240,15 +240,17 @@ pub fn decompress_src<S: Src>(
                 if b.len() < hl + packed {
                     return Err(Error::Truncated);
                 }
-                let bytes = dec.decode_in_plain(&hdr, &b[hl..])?;
                 if filtered {
+                    let bytes = dec.decode_in_plain(&hdr, &b[hl..])?;
                     // The check is of the block's final output, after the filters.
                     chain.push(bytes, &mut |b| {
                         ck.update(b);
                         consumer(b)
                     })?;
                 } else {
-                    ck.update(bytes);
+                    // Check in pieces while still in cache; the consumer gets only whole chunks.
+                    let (bytes, checked) = dec.decode_in_pieces(&hdr, &b[hl..], &mut |piece| ck.update(piece))?;
+                    ck.update(&bytes[checked..]);
                     consumer(bytes)?;
                 }
                 src.consume(hl + packed);

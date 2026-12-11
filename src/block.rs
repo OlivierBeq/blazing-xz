@@ -11,13 +11,20 @@
 
 use crate::error::{Error, Result};
 use crate::lzma::shadow::{self, Code, Far, Hash};
-use crate::lzma::{decode_chunk_in, Model, Span, INPUT_PAD};
+use crate::lzma::{decode_chunk_in, decode_chunk_in_pieces, Model, Pieces, Span, INPUT_PAD};
 use crate::scan::{ChunkHeader, ChunkKind};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use crate::winbuf::WinBuf;
 
 /// Largest output of a single chunk.
 const CHUNK_MAX: usize = 1 << 21;
+
+/// Output bytes after which [`BlockDecoder::decode_in_pieces`] shows them to its sink while
+/// the chunk is still being decoded.
+const PIECE: usize = 256 << 10;
+
+/// What looks at the output of [`BlockDecoder::decode_in_pieces`].
+pub type Sink<'a> = &'a mut dyn FnMut(&[u8]);
 
 /// Output bytes after which the statistics for a shadow are first looked at (again at eight
 /// times this). A switch for the tests, as are the other statics below.
@@ -215,15 +222,27 @@ impl BlockDecoder {
             self.consider_shadow();
         }
         if self.shadow.is_some() {
-            return self.decode_in_shadow(h, input);
+            return self.decode_in_shadow(h, input, None).map(|(bytes, _)| bytes);
         }
-        self.decode_in_bytes(h, input)
+        self.decode_in_bytes(h, input, None).map(|(bytes, _)| bytes)
+    }
+
+    /// As [`decode_in_plain`](Self::decode_in_plain), but a large chunk's output is also shown
+    /// to `sink` in pieces while it is decoded. Returns the bytes and how many `sink` has seen.
+    pub fn decode_in_pieces(&mut self, h: &ChunkHeader, input: &[u8], sink: Sink<'_>) -> Result<(&[u8], usize)> {
+        if self.position >= self.probe_at && self.shadow.is_none() {
+            self.consider_shadow();
+        }
+        if self.shadow.is_some() {
+            return self.decode_in_shadow(h, input, Some(sink));
+        }
+        self.decode_in_bytes(h, input, Some(sink))
     }
 
     /// The byte-window decode with a shadow: far match sources are read from the shadow, and
     /// the chunk's output is added to it.
     #[inline(never)]
-    fn decode_in_shadow(&mut self, h: &ChunkHeader, input: &[u8]) -> Result<&[u8]> {
+    fn decode_in_shadow(&mut self, h: &ChunkHeader, input: &[u8], sink: Option<Sink<'_>>) -> Result<(&[u8], usize)> {
         let packed = h.packed as usize;
         if input.len() < packed {
             return Err(Error::Truncated);
@@ -232,18 +251,25 @@ impl BlockDecoder {
         let len = h.unpacked as usize;
         let span = self.span(len);
         let s = self.shadow.as_mut().expect("shadow");
+        // In pieces only if there are at least two.
+        let mut pieces = match sink {
+            Some(sink) if len > PIECE + PIECE / 2 => Some(Pieces { size: PIECE, handed: span.start, sink }),
+            _ => None,
+        };
         if h.kind.is_lzma() {
             let model = self.model.as_mut().expect("props seen");
             // The shadow loop is built for `lc = 3, lp = 0, pb = 2` and padded input; any
             // other chunk reads the byte window only.
             if model.is_lc3_lp0_pb2() && input.len() >= packed + INPUT_PAD {
                 let mut far = Far::new(&s.sh, s.off, &s.code, SHADOW_MIN_DIST.load(Ordering::Relaxed), s.simd);
-                let res = shadow::decode_chunk_far(model, input, packed, &mut self.buf, span, &mut far);
+                let res = shadow::decode_chunk_far(model, input, packed, &mut self.buf, span, &mut far, pieces.as_mut());
                 s.served += far.served;
                 s.fallbacks += far.fallbacks;
                 SHADOW_SERVED.fetch_add(far.served as usize, Ordering::Relaxed);
                 SHADOW_FALLBACKS.fetch_add(far.fallbacks as usize, Ordering::Relaxed);
                 res?;
+            } else if let Some(p) = pieces.as_mut() {
+                decode_chunk_in_pieces(model, input, packed, &mut self.buf, span, p)?;
             } else {
                 decode_chunk_in(model, input, packed, &mut self.buf, span)?;
             }
@@ -270,13 +296,15 @@ impl BlockDecoder {
                 self.probe_at = u64::MAX;
             }
         }
-        Ok(self.commit(len))
+        // What `sink` has seen (of an uncompressed chunk: nothing).
+        let seen = pieces.map_or(0, |p| p.handed - span.start);
+        Ok((self.commit(len), seen))
     }
 
     /// The byte-window decode of [`decode_in_plain`](Self::decode_in_plain). Out of line so
     /// that the hot loop compiled into it does not share a function with the shadow path.
     #[inline(never)]
-    fn decode_in_bytes(&mut self, h: &ChunkHeader, input: &[u8]) -> Result<&[u8]> {
+    fn decode_in_bytes(&mut self, h: &ChunkHeader, input: &[u8], sink: Option<Sink<'_>>) -> Result<(&[u8], usize)> {
         self.shadow = None;
         let packed = h.packed as usize;
         if input.len() < packed {
@@ -285,13 +313,23 @@ impl BlockDecoder {
         self.prepare(h)?;
         let len = h.unpacked as usize;
         let span = self.span(len);
+        // Bytes of the chunk that `sink` has seen.
+        let mut seen = 0;
         if h.kind.is_lzma() {
             let model = self.model.as_mut().expect("props seen");
-            decode_chunk_in(model, input, packed, &mut self.buf, span)?;
+            match sink {
+                // In pieces only if there are at least two.
+                Some(sink) if len > PIECE + PIECE / 2 => {
+                    let mut pieces = Pieces { size: PIECE, handed: span.start, sink };
+                    decode_chunk_in_pieces(model, input, packed, &mut self.buf, span, &mut pieces)?;
+                    seen = pieces.handed - span.start;
+                }
+                _ => decode_chunk_in(model, input, packed, &mut self.buf, span)?,
+            }
         } else {
             self.buf[span.start..span.start + len].copy_from_slice(&input[..packed]);
         }
-        Ok(self.commit(len))
+        Ok((self.commit(len), seen))
     }
 
     /// Looks at the last bytes of history and, if 15 byte values cover nearly all of them,
