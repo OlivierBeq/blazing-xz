@@ -39,6 +39,13 @@ name = "blazing_xz"
 # Pure Rust, no dependencies of its own. Used for its hardware-accelerated checksums.
 xz-native = "1.2"
 
+[features]
+# Other forms of the decode loop, to time on other processors; same output.
+# The range decoder carries `range >> 11` next to the range (see `Rc` in src/lzma.rs).
+split-range = []
+# A counter's update is computed (two shifts and a select) instead of read from a table.
+arith-update = []
+
 [dev-dependencies]
 rand = "0.9"
 

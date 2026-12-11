@@ -83,8 +83,12 @@ static NEXT: [u16; 4096] = {
 /// The counter `p` after decoding `one`, read from [`NEXT`]. Equal to the arithmetic update
 /// for every `p < 2048`, the only values a counter of a valid model takes; the index is
 /// masked so that a corrupt model cannot read outside the table.
+/// With the feature `arith-update` it is computed instead.
 #[inline(always)]
 fn next_prob(p: u32, one: bool) -> u32 {
+    if cfg!(feature = "arith-update") {
+        return select_unpredictable(one, p.wrapping_sub(p >> 5), p.wrapping_add(2048u32.wrapping_sub(p) >> 5));
+    }
     // SAFETY: the index is below 4096, the length of `NEXT`.
     unsafe { *NEXT.as_ptr().add((2 * p as usize + one as usize) & 4095) as u32 }
 }
@@ -184,13 +188,29 @@ fn prefetch(p: *const u8) {
     unsafe {
         core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(p.cast());
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "x86", target_feature = "sse"))]
+    // SAFETY: as above; the instruction is part of SSE, which this build requires.
+    unsafe {
+        core::arch::x86::_mm_prefetch::<{ core::arch::x86::_MM_HINT_T0 }>(p.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `prfm` is a hint that never faults; nothing is read or written through `p`.
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p as usize, options(nomem, nostack, preserves_flags));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", all(target_arch = "x86", target_feature = "sse"))))]
     let _ = p;
 }
 
 /// The range decoder, over a padded input.
+///
+/// With the feature `split-range` it also carries `hi = range >> 11`, so that the range after
+/// a 1 bit is one multiply-subtract (see `mul_sub`). The values are the same.
 struct Rc<'a> {
     range: u32,
+    /// `range >> 11`, whenever a method returns.
+    #[cfg(feature = "split-range")]
+    hi: u32,
     code: u32,
     /// Next input byte. Always inside the padded input (see `normalize`).
     ptr: *const u8,
@@ -199,10 +219,185 @@ struct Rc<'a> {
     _inp: PhantomData<&'a [u8]>,
 }
 
+/// `range - hi * p`, the range after a 1 bit, as one `msub` on AArch64 (the compiler would
+/// subtract the bound instead).
+#[cfg(feature = "split-range")]
+#[inline(always)]
+fn mul_sub(range: u32, hi: u32, p: u32) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let r: u32;
+        // SAFETY: one arithmetic instruction on registers.
+        unsafe {
+            core::arch::asm!(
+                "msub {r:w}, {h:w}, {p:w}, {a:w}",
+                h = in(reg) hi,
+                p = in(reg) p,
+                a = in(reg) range,
+                r = lateout(reg) r,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        r
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    range.wrapping_sub(hi.wrapping_mul(p))
+}
+
+/// For a bit with counter `p`: `(bound, rest, bound >> 11, rest >> 11)`, where `rest` is the
+/// range after a 1 bit. In assembly on AArch64, as [`mul_sub`].
+#[cfg(feature = "split-range")]
+#[inline(always)]
+fn both_arms(range: u32, hi: u32, p: u32) -> (u32, u32, u32, u32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (bound, rest, bound_hi, rest_hi): (u32, u32, u32, u32);
+        // SAFETY: arithmetic on registers only.
+        unsafe {
+            core::arch::asm!(
+                "mul {b:w}, {h:w}, {p:w}",
+                "msub {r:w}, {h:w}, {p:w}, {a:w}",
+                "lsr {bh:w}, {b:w}, #11",
+                "lsr {rh:w}, {r:w}, #11",
+                h = in(reg) hi,
+                p = in(reg) p,
+                a = in(reg) range,
+                // `bound` is written while the inputs are still needed; the others are not.
+                b = out(reg) bound,
+                r = lateout(reg) rest,
+                bh = lateout(reg) bound_hi,
+                rh = lateout(reg) rest_hi,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        (bound, rest, bound_hi, rest_hi)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let bound = hi.wrapping_mul(p);
+        let rest = range.wrapping_sub(bound);
+        (bound, rest, bound >> 11, rest >> 11)
+    }
+}
+
+/// The arithmetic of one modelled bit, in the plain form (see [`Rc`]). The counter and the
+/// normalisation are the caller's.
+#[cfg(not(feature = "split-range"))]
 impl Rc<'_> {
+    /// The bound of a bit with counter `p`.
+    #[inline(always)]
+    fn bound(&self, p: u32) -> u32 {
+        (self.range >> 11) * p
+    }
+
+    /// [`bound`](Self::bound) for a counter that is still in memory.
+    #[inline(always)]
+    fn bound_at(&self, p: &u16) -> u32 {
+        (self.range >> 11) * (*p as u32)
+    }
+
+    /// Takes the bit as 0 (`code < bound`).
+    #[inline(always)]
+    fn zero(&mut self, bound: u32) {
+        self.range = bound;
+    }
+
+    /// Takes the bit as 1 (`code >= bound`).
+    #[inline(always)]
+    fn one(&mut self, bound: u32, _p: u32) {
+        self.range -= bound;
+        self.code -= bound;
+    }
+
+    /// Decodes the bit without a branch on its value.
+    #[inline(always)]
+    fn select(&mut self, p: u32) -> bool {
+        let bound = (self.range >> 11) * p;
+        let one = self.code >= bound;
+        self.range = select_unpredictable(one, self.range.wrapping_sub(bound), bound);
+        self.code = select_unpredictable(one, self.code.wrapping_sub(bound), self.code);
+        one
+    }
+
+    /// Called after `range` was written directly.
+    #[inline(always)]
+    fn sync(&mut self) {}
+}
+
+/// The arithmetic of one modelled bit, in the split form (see [`Rc`]).
+#[cfg(feature = "split-range")]
+impl Rc<'_> {
+    /// The bound of a bit with counter `p`.
+    #[inline(always)]
+    fn bound(&self, p: u32) -> u32 {
+        debug_assert!(self.hi == self.range >> 11);
+        self.hi.wrapping_mul(p)
+    }
+
+    /// [`bound`](Self::bound) for a counter that is still in memory.
+    #[inline(always)]
+    fn bound_at(&self, p: &u16) -> u32 {
+        self.bound(*p as u32)
+    }
+
+    /// Takes the bit as 0 (`code < bound`).
+    #[inline(always)]
+    fn zero(&mut self, bound: u32) {
+        self.range = bound;
+        self.hi = bound >> 11;
+    }
+
+    /// Takes the bit as 1 (`code >= bound`).
+    #[inline(always)]
+    fn one(&mut self, bound: u32, p: u32) {
+        self.range = mul_sub(self.range, self.hi, p);
+        self.hi = self.range >> 11;
+        self.code = self.code.wrapping_sub(bound);
+    }
+
+    /// Decodes the bit without a branch on its value.
+    #[inline(always)]
+    fn select(&mut self, p: u32) -> bool {
+        debug_assert!(self.hi == self.range >> 11);
+        let (bound, rest, bound_hi, rest_hi) = both_arms(self.range, self.hi, p);
+        let one = self.code >= bound;
+        self.range = select_unpredictable(one, rest, bound);
+        self.hi = select_unpredictable(one, rest_hi, bound_hi);
+        self.code = select_unpredictable(one, self.code.wrapping_sub(bound), self.code);
+        one
+    }
+
+    /// Called after `range` was written directly: brings `hi` up to date.
+    #[inline(always)]
+    fn sync(&mut self) {
+        self.hi = self.range >> 11;
+    }
+}
+
+impl<'a> Rc<'a> {
+    /// A decoder in the given state whose next input byte is at `ptr`; `end` is the end of
+    /// the payload.
+    #[inline(always)]
+    fn new(range: u32, code: u32, ptr: *const u8, end: *const u8) -> Self {
+        Self {
+            range,
+            #[cfg(feature = "split-range")]
+            hi: range >> 11,
+            code,
+            ptr,
+            end,
+            _inp: PhantomData,
+        }
+    }
+
     #[inline(always)]
     fn normalize(&mut self) {
         if self.range < TOP {
+            // `(range << 8) >> 11`, without waiting for the shift below.
+            #[cfg(feature = "split-range")]
+            {
+                self.hi = self.range >> 3;
+            }
             self.range <<= 8;
             // SAFETY: the input is the chunk payload followed by `INPUT_PAD` readable bytes. The
             // main loop checks `ptr <= end` before every symbol, and one symbol reads fewer
@@ -224,14 +419,13 @@ impl Rc<'_> {
         // model's own masks (`state < 12`, `pos_state < 16`, tree symbols below their limit,
         // literal context below `1 << (lc + lp)`), all inside the `probs` allocation.
         let p = unsafe { probs.get_unchecked_mut(idx) };
-        let bound = (self.range >> 11) * (*p as u32);
+        let bound = self.bound_at(p);
         if self.code < bound {
-            self.range = bound;
+            self.zero(bound);
             *p += (2048 - *p) >> 5;
             0
         } else {
-            self.range -= bound;
-            self.code -= bound;
+            self.one(bound, *p as u32);
             *p -= *p >> 5;
             1
         }
@@ -251,26 +445,23 @@ impl Rc<'_> {
         let c1 = *kids.add(1) as u32;
         self.normalize();
         let p = *pv;
-        let bound = (self.range >> 11) * p;
         if BRANCHY & kind != 0 {
+            let bound = self.bound(p);
             let one = self.code >= bound;
             if one {
-                self.range -= bound;
-                self.code -= bound;
+                self.one(bound, p);
                 *node.add(*sym) = (p - (p >> 5)) as u16;
                 *sym = 2 * *sym + 1;
                 *pv = c1;
             } else {
-                self.range = bound;
+                self.zero(bound);
                 *node.add(*sym) = (p + ((2048 - p) >> 5)) as u16;
                 *sym *= 2;
                 *pv = c0;
             }
             return one as u32;
         }
-        let one = self.code >= bound;
-        self.range = select_unpredictable(one, self.range.wrapping_sub(bound), bound);
-        self.code = select_unpredictable(one, self.code.wrapping_sub(bound), self.code);
+        let one = self.select(p);
         *node.add(*sym) = next_prob(p, one) as u16;
         *sym = 2 * *sym + one as usize;
         *pv = select_unpredictable(one, c1, c0);
@@ -372,6 +563,7 @@ impl Rc<'_> {
             self.code = select_unpredictable(one, self.code.wrapping_sub(self.range), self.code);
             dest = (dest << 1) | one as u32;
         }
+        self.sync();
         dest
     }
 
@@ -456,6 +648,7 @@ impl Rc<'_> {
         }
         self.code = rest as u32;
         self.range = d as u32;
+        self.sync();
         // SAFETY: `8t <= 40`, inside the 8 bytes just read.
         self.ptr = unsafe { self.ptr.add((t8 >> 3) as usize) };
         (dest << n) | v
@@ -867,16 +1060,10 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc, const PIECED: bool>(
         // The range coder goes on where the last piece left it.
         assert!(inp.len() >= payload_len + INPUT_PAD);
         let st = x.l1();
-        Rc { range: st.range, code: st.code, ptr: inp.as_ptr(), end: inp[payload_len..].as_ptr(), _inp: PhantomData }
+        Rc::new(st.range, st.code, inp.as_ptr(), inp[payload_len..].as_ptr())
     } else {
         assert!(payload_len >= 5 && inp.len() >= payload_len + INPUT_PAD);
-        Rc {
-            range: u32::MAX,
-            code: u32::from_be_bytes([inp[1], inp[2], inp[3], inp[4]]),
-            ptr: inp[5..].as_ptr(),
-            end: inp[payload_len..].as_ptr(),
-            _inp: PhantomData,
-        }
+        Rc::new(u32::MAX, u32::from_be_bytes([inp[1], inp[2], inp[3], inp[4]]), inp[5..].as_ptr(), inp[payload_len..].as_ptr())
     };
     let probs = &mut model.probs[..];
     let (lc, lp_mask, pos_mask) = if FIXED { (3, 0, 3) } else { (model.lc, model.lp_mask, model.pos_mask) };
@@ -998,10 +1185,7 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc, const PIECED: bool>(
                             let c0 = *node.add(i0) as u32;
                             let c1 = *node.add(i1) as u32;
                             rc.normalize();
-                            let bound = (rc.range >> 11) * pv;
-                            let one = rc.code >= bound;
-                            rc.range = select_unpredictable(one, rc.range.wrapping_sub(bound), bound);
-                            rc.code = select_unpredictable(one, rc.code.wrapping_sub(bound), rc.code);
+                            let one = rc.select(pv);
                             *node.add(idx) = next_prob(pv, one) as u16;
                             sym = 2 * sym + one as usize;
                             matching = select_unpredictable(one, matching & !zero, matching & zero);
@@ -1255,6 +1439,10 @@ mod tests {
         for p in [2048u32, 4095, 65535] {
             let _ = (next_prob(p, false), next_prob(p, true));
         }
+        // The table itself, whichever form `next_prob` uses.
+        for p in 0..2048usize {
+            assert_eq!((NEXT[2 * p] as usize, NEXT[2 * p + 1] as usize), (p + ((2048 - p) >> 5), p - (p >> 5)));
+        }
     }
 
     /// Every form of the match copy must give what a byte-by-byte copy gives.
@@ -1297,7 +1485,7 @@ mod tests {
             };
             let code = if case % 7 == 0 { range - 1 - rng.random_range(0..range.min(300)) } else { rng.random_range(0..range) };
             let n = rng.random_range(1..=26);
-            let new = |inp: &[u8]| Rc { range, code, ptr: inp.as_ptr(), end: inp[16..].as_ptr(), _inp: PhantomData };
+            let new = |inp: &[u8]| Rc::new(range, code, inp.as_ptr(), inp[16..].as_ptr());
 
             // Reference: the plain loop, also checking that `code < range` holds throughout.
             let mut a = new(&inp);
@@ -1327,6 +1515,111 @@ mod tests {
             assert_eq!((b.range, b.code, b.ptr), (a.range, a.code, a.ptr), "state, case {case}: range {range:#x} code {code:#x} n {n}");
         }
         assert!(checked > 390_000);
+    }
+
+    /// In the split form, `hi` must be `range >> 11` between two operations.
+    fn consistent(rc: &Rc) -> bool {
+        rc.bound(1) == rc.range >> 11
+    }
+
+    /// Every operation of the range decoder must leave the state that the format's arithmetic,
+    /// written out here, leaves: the bit, the range, the code and the bytes consumed.
+    #[test]
+    fn bit_steps_match_the_plain_arithmetic() {
+        const LEN: usize = 1 << 14;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(13);
+        let mut inp = vec![0u8; LEN + INPUT_PAD];
+        let mut steps = 0u32;
+        for round in 0..3000u32 {
+            rng.fill(&mut inp[..LEN]);
+            // As at the start of a chunk, or any state a decoder can be in between two symbols.
+            let mut range: u32 = match round % 3 {
+                0 => u32::MAX,
+                1 => rng.random_range(1 << 24..=u32::MAX),
+                _ => rng.random_range(1 << 16..1 << 24),
+            };
+            let mut code = rng.random_range(0..range);
+            let mut at = 0usize;
+            let mut rc = Rc::new(range, code, inp.as_ptr(), inp[LEN..].as_ptr());
+            let normalize = |range: &mut u32, code: &mut u32, at: &mut usize| {
+                if *range < TOP {
+                    *range <<= 8;
+                    *code = (*code << 8) | inp[*at] as u32;
+                    *at += 1;
+                }
+            };
+            for _ in 0..1500 {
+                // Counters as a model holds them (31 to 2017), and the values at the edges.
+                let p: u32 = match rng.random_range(0..16) {
+                    0 => [0, 1, 31, 2017, 2047, 2048][rng.random_range(0..6)],
+                    1..=8 => rng.random_range(31..=2017),
+                    _ => rng.random_range(900..1200),
+                };
+                let kind = rng.random_range(0..10);
+                if kind < 8 {
+                    normalize(&mut range, &mut code, &mut at);
+                    let bound = (range >> 11) * p;
+                    let want = code >= bound;
+                    if want {
+                        range -= bound;
+                        code -= bound;
+                    } else {
+                        range = bound;
+                    }
+                    rc.normalize();
+                    let got = if kind < 4 {
+                        rc.select(p)
+                    } else {
+                        let b = rc.bound(p);
+                        assert_eq!(b, bound);
+                        if rc.code < b {
+                            rc.zero(b);
+                            false
+                        } else {
+                            rc.one(b, p);
+                            true
+                        }
+                    };
+                    assert_eq!(got, want, "bit, round {round}");
+                } else {
+                    // Direct bits: by the loop, or by the division, which also normalises.
+                    let n = if kind == 8 { rng.random_range(1..=4) } else { rng.random_range(1..=26) };
+                    let mut bits = 1u32;
+                    for _ in 0..n {
+                        normalize(&mut range, &mut code, &mut at);
+                        range >>= 1;
+                        let one = code >= range;
+                        if one {
+                            code -= range;
+                        }
+                        bits = (bits << 1) | one as u32;
+                    }
+                    let got = if kind == 8 { rc.direct_loop(1, n) } else { rc.direct_division(1, n) };
+                    assert_eq!(got, bits, "direct bits, round {round}");
+                    assert!(consistent(&rc), "round {round}");
+                    normalize(&mut range, &mut code, &mut at);
+                    rc.normalize();
+                }
+                assert!(consistent(&rc), "round {round}");
+                assert_eq!((rc.range, rc.code, rc.ptr as usize - inp.as_ptr() as usize), (range, code, at), "state, round {round}");
+                steps += 1;
+                // Decoding keeps `code < range`; a range of 0 cannot be left.
+                assert!(code < range);
+            }
+            assert!(at < LEN);
+        }
+        assert_eq!(steps, 4_500_000);
+    }
+
+    /// A prefetch must be harmless whatever the address.
+    #[test]
+    fn prefetch_takes_any_address() {
+        let x = [0u8; 64];
+        for p in [std::ptr::null(), x.as_ptr(), usize::MAX as *const u8, 0x10 as *const u8, (1u64 << 47) as usize as *const u8] {
+            prefetch(p);
+            prefetch(p.wrapping_sub(1 << 30));
+        }
+        assert_eq!(x, [0u8; 64]);
     }
 
     /// On x86-64, the assembly form of the division tail must give the same values as the

@@ -206,13 +206,18 @@ pub fn find_hash(top: &[u8; 15]) -> Option<(Hash, [u8; 15])> {
     Some((hash, by_code))
 }
 
-/// True if this CPU runs the vector forms of [`pack`] and of the expansion.
+/// True if this CPU runs the vector forms of [`pack`] and of the expansion (AVX2 and SSSE3,
+/// or NEON).
 pub fn simd_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("ssse3")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))))]
     {
         false
     }
@@ -255,7 +260,15 @@ fn pack_linear(sh: &mut [u8], code: &Code, hash: Option<&Hash>, simd: bool, star
         i += blocks * 32;
         o += blocks * 16;
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    if let (Some(hash), true) = (hash, simd) {
+        let blocks = (n - i) / 32;
+        // SAFETY: NEON is in the target; reads and writes stay inside both slices, as asserted above.
+        unsafe { pack_neon(sh.as_mut_ptr().add(o), bytes.as_ptr().add(i), blocks, code, hash) };
+        i += blocks * 32;
+        o += blocks * 16;
+    }
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))))]
     let _ = (hash, simd);
     while i + 2 <= n {
         sh[o] = code.enc[bytes[i] as usize] | code.enc[bytes[i + 1] as usize] << 4;
@@ -293,6 +306,29 @@ unsafe fn pack_avx2(mut dst: *mut u8, mut src: *const u8, blocks: usize, code: &
     }
 }
 
+/// `blocks` times: 32 bytes at `src` to their 32 codes, 16 bytes at `dst`, as the AVX2 form.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn pack_neon(mut dst: *mut u8, mut src: *const u8, blocks: usize, code: &Code, hash: &Hash) {
+    use core::arch::aarch64::*;
+    let (tlo, thi, dec) = (vld1q_u8(hash.lo.as_ptr()), vld1q_u8(hash.hi.as_ptr()), vld1q_u8(code.dec.as_ptr()));
+    let m0f = vdupq_n_u8(0x0F);
+    // 16 bytes to their 16 codes.
+    let codes = |b: uint8x16_t| {
+        let h = veorq_u8(vqtbl1q_u8(tlo, vandq_u8(b, m0f)), vqtbl1q_u8(thi, vshrq_n_u8::<4>(b)));
+        // The hash is the code if the byte is the code's value for it; otherwise an escape.
+        let eq = vceqq_u8(vqtbl1q_u8(dec, h), b);
+        vorrq_u8(h, vbicq_u8(m0f, eq))
+    };
+    for _ in 0..blocks {
+        let (c0, c1) = (codes(vld1q_u8(src)), codes(vld1q_u8(src.add(16))));
+        // Two codes to one byte: first + 16 * second.
+        vst1q_u8(dst, vsliq_n_u8::<4>(vuzp1q_u8(c0, c1), vuzp2q_u8(c0, c1)));
+        src = src.add(32);
+        dst = dst.add(16);
+    }
+}
+
 /// The shadow as a chunk decode sees it.
 pub struct Far<'a> {
     /// The ring and its mirror; every position before the chunk, as far back as a match may
@@ -304,8 +340,8 @@ pub struct Far<'a> {
     code: &'a Code,
     /// Matches from this distance on are read from the shadow.
     min_dist: usize,
-    /// The CPU has the vector expansion (only read on x86-64).
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    /// The CPU has the vector expansion (only read where there is one).
+    #[cfg_attr(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))), allow(dead_code))]
     simd: bool,
     /// Matches expanded from the shadow.
     pub served: u64,
@@ -333,6 +369,11 @@ impl<'a> Far<'a> {
         if self.simd {
             // SAFETY: `simd` is set only when the CPU has SSSE3.
             return unsafe { self.flush_ssse3(buf, p, dist, len) };
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        if self.simd {
+            // SAFETY: NEON is part of this build's target.
+            return unsafe { self.flush_neon(buf, p, dist, len) };
         }
         self.flush_table(buf, p, dist, len)
     }
@@ -406,6 +447,53 @@ impl<'a> Far<'a> {
                 let v = _mm_cvtsi64_si128(x as i64);
                 let codes = _mm_unpacklo_epi8(_mm_and_si128(v, m0f), _mm_and_si128(_mm_srli_epi16::<4>(v), m0f));
                 _mm_storeu_si128(dp.cast(), _mm_shuffle_epi8(dec, codes));
+                if left <= 14 {
+                    if t & ((2u64 << (4 * left)) - 1) != 0 {
+                        break;
+                    }
+                    self.served += 1;
+                    // The last code of the match and the one after it: one shift from the
+                    // load (the shift is at most 4 + 52, so both codes are in the word).
+                    let two = (raw >> (ss + 4 * (left as u32 - 1))) & 0xFF;
+                    return *self.code.exp.get_unchecked(two as usize) as u32;
+                }
+                if t & ((1u64 << 56) - 1) != 0 {
+                    break;
+                }
+                left -= 14;
+                sp = sp.add(7);
+                dp = dp.add(14);
+            }
+            self.fallbacks += 1;
+        }
+        Self::from_bytes(buf, p, dist, len)
+    }
+
+    /// The SSSE3 form with NEON: the same steps, stores and results.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    #[target_feature(enable = "neon")]
+    #[inline(never)]
+    unsafe fn flush_neon(&mut self, buf: &mut [u8], p: usize, dist: usize, len: usize) -> u32 {
+        use core::arch::aarch64::*;
+        if self.eligible(buf, p, dist, len) {
+            // SAFETY (all accesses below): as in `flush_table`.
+            let s = (p - dist).wrapping_add(self.off) & self.mask;
+            let ss = ((s & 1) * 4) as u32;
+            let mut sp = self.sh.as_ptr().add(s >> 1);
+            let mut dp = buf.as_mut_ptr().add(p);
+            let mut left = len;
+            let dec = vld1q_u8(self.code.dec.as_ptr());
+            let m0f = vdupq_n_u8(0x0F);
+            loop {
+                let raw = u64::from_le(sp.cast::<u64>().read_unaligned());
+                let x = raw >> ss;
+                // Bit 4i is set if code i is the escape.
+                let t = x & (x >> 1);
+                let t = t & (t >> 2) & ONES;
+                // The 16 codes of the word, one per byte.
+                let v = vreinterpretq_u8_u64(vdupq_n_u64(x));
+                let codes = vzip1q_u8(vandq_u8(v, m0f), vshrq_n_u8::<4>(v));
+                vst1q_u8(dp, vqtbl1q_u8(dec, codes));
                 if left <= 14 {
                     if t & ((2u64 << (4 * left)) - 1) != 0 {
                         break;
@@ -604,6 +692,62 @@ mod tests {
             *g = ((i / 5) << 4 | (i % 5)) as u8;
         }
         assert!(find_hash(&grid).is_none());
+    }
+
+    /// The vector forms of packing and expansion must give the same results as the portable
+    /// forms, for any code, escape rate, ring position and match.
+    #[test]
+    fn vector_forms_match_the_portable_forms() {
+        if !simd_available() {
+            return;
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(21);
+        let n = 1 << 14;
+        let mut cases = 0;
+        while cases < 24 {
+            // Fifteen distinct byte values, from anywhere or mostly those of a table of numbers.
+            let mut all: Vec<u8> = (0..=255).collect();
+            for i in 0..15 {
+                let j = rng.random_range(i..256);
+                all.swap(i, j);
+            }
+            let mut top = [0u8; 15];
+            top.copy_from_slice(&all[..15]);
+            if cases % 2 == 0 {
+                top.copy_from_slice(b"0123456789\t.-\r\n");
+                top[rng.random_range(0..15)] = b'A' + (cases as u8);
+            }
+            let Some((hash, by_code)) = find_hash(&top) else { continue };
+            cases += 1;
+            let code = Code::new(&by_code);
+            // Bytes outside the code: none, or one byte in 3 to 500, of any value.
+            let rate = [0u32, 3, 20, 60, 500][cases % 5];
+            let data: Vec<u8> = (0..n).map(|_| if rate != 0 && rng.random_range(0..rate) == 0 { rng.random() } else { top[rng.random_range(0..15)] }).collect();
+            let off = rng.random_range(0..n);
+            let (mut a, mut b) = (vec![0xA5u8; n / 2 + MIRROR], vec![0xA5u8; n / 2 + MIRROR]);
+            let mut at = 0;
+            while at < n - 1 {
+                let len = rng.random_range(0..700).min(n - 1 - at);
+                pack(&mut a, &code, Some(&hash), true, (at + off) & (n - 1), &data[at..at + len]);
+                pack(&mut b, &code, Some(&hash), false, (at + off) & (n - 1), &data[at..at + len]);
+                at += len;
+                assert!(a == b, "case {cases}: shadow after {at} bytes");
+            }
+            let mut fa = Far::new(&a, off, &code, 16, true);
+            let mut fb = Far::new(&b, off, &code, 16, false);
+            let (mut ba, mut bb) = (data.clone(), data.clone());
+            ba.resize(n + 600, 0);
+            bb.resize(n + 600, 0);
+            for _ in 0..20000 {
+                let len = rng.random_range(1..=273usize);
+                let s = rng.random_range(0..n - 300);
+                let (pa, pb) = (fa.flush(&mut ba, n, n - s, len), fb.flush(&mut bb, n, n - s, len));
+                assert_eq!(pa, pb, "case {cases}: pair");
+                assert_eq!(ba[n..n + len], bb[n..n + len], "case {cases}: bytes");
+                assert_eq!((fa.served, fa.fallbacks), (fb.served, fb.fallbacks), "case {cases}: source");
+            }
+            assert!(fa.served + fa.fallbacks == 20000);
+        }
     }
 
     #[test]
