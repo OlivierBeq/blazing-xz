@@ -81,6 +81,7 @@ another gain on this list possible, and their row says which.
 | Length trees decoded with a branch per bit; the other trees with a select | 1.01 / 1.00 / 1.02. A select on every length tree costs `csv-388M` 7% |
 | A few length-tree levels by select, chosen level by level and per coder from a model of which branches mispredict (see [branches](#failed-branches)): the three levels of the match-length middle tree, levels 1 and 2 of the rep-length low tree | slice -0.6 to -1.8%; full `tsv-3.4G` -1.3%; `csv-388M` unchanged |
 | Counter update read from an 8 KB table, `NEXT[2p + bit]`, in the select-based tree steps and the matched literal, instead of two shifts and a select | 1.03 / 1.03 / 1.02. The shifts and selects competed with the range coder for ports 0 and 6. Equal to the arithmetic for every counter value (unit test) |
+| The distance-slot coder of a match made a constant on the mid and high length paths (`min(len - 2, 3)` is 3 for every length of 10 or more), so that the address of the slot tree's root counter does not wait for the last length bit, which the mid tree decodes by select | `tsv-57M` 1.023 and `tsv-210M` 1.015 (means of 8 passes); nothing beyond 1% on `csv-synth`, the high-ratio files or SD text. On the [synthetic files](benchmarks.md#other-processors): text table 1.02 to 1.03, numeric vectors 1.015 to 1.04 |
 
 <a id="worked-literals"></a>
 

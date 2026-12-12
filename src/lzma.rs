@@ -655,13 +655,16 @@ impl<'a> Rc<'a> {
     }
 
     #[inline(always)]
-    fn len(&mut self, probs: &mut [u16], coder: usize, pos_state: usize, sel: u32) -> usize {
+    fn len(&mut self, probs: &mut [u16], coder: usize, pos_state: usize, sel: u32) -> (usize, usize) {
+        // The second value is the distance-slot coder, `min(len - 2, 3)`, a constant for the
+        // mid and high trees so that it does not wait for the last length bit.
         if self.bit(probs, coder) == 0 {
-            2 + (self.tree_sel(probs, coder + LEN_LOW + pos_state * 8, 3, K_LEN, sel & 7) - 8) as usize
+            let l = (self.tree_sel(probs, coder + LEN_LOW + pos_state * 8, 3, K_LEN, sel & 7) - 8) as usize;
+            (2 + l, l.min(3))
         } else if self.bit(probs, coder + LEN_CHOICE2) == 0 {
-            10 + (self.tree_sel(probs, coder + LEN_MID + pos_state * 8, 3, K_LEN, (sel >> 3) & 7) - 8) as usize
+            (10 + (self.tree_sel(probs, coder + LEN_MID + pos_state * 8, 3, K_LEN, (sel >> 3) & 7) - 8) as usize, 3)
         } else {
-            18 + (self.tree_sel(probs, coder + LEN_HIGH, 8, K_LEN, sel >> 6) - 256) as usize
+            (18 + (self.tree_sel(probs, coder + LEN_HIGH, 8, K_LEN, sel >> 6) - 256) as usize, 3)
         }
     }
 }
@@ -1233,9 +1236,9 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc, const PIECED: bool>(
                 rep3 = rep2;
                 rep2 = rep1;
                 rep1 = rep0;
-                len = rc.len(probs, MATCH_LEN, pos_state, LEN_SEL_MATCH);
+                let dist_state;
+                (len, dist_state) = rc.len(probs, MATCH_LEN, pos_state, LEN_SEL_MATCH);
                 state = if state < LIT_STATES { 7 } else { 10 };
-                let dist_state = (len - 2).min(3);
                 let slot = rc.tree(probs, DIST_SLOT + dist_state * 64, 6, K_SLOT) - 64;
                 if slot < 4 {
                     rep0 = slot;
@@ -1324,7 +1327,7 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc, const PIECED: bool>(
                     rep0 = dist;
                 }
                 state = if state < LIT_STATES { 8 } else { 11 };
-                len = rc.len(probs, REP_LEN, pos_state, LEN_SEL_REP);
+                len = rc.len(probs, REP_LEN, pos_state, LEN_SEL_REP).0;
             }
 
             if rep0 as usize >= (pos - lo).min(span.dict_size) {
