@@ -146,6 +146,11 @@ impl BlockDecoder {
         })
     }
 
+    /// True if this decoder can decode a block with `dict_size` after a [`restart`](Self::restart).
+    pub fn has_dict_size(&self, dict_size: u32) -> bool {
+        self.dict_size == (dict_size as usize).max(4096)
+    }
+
     /// Back to the state of a new decoder (the next chunk must reset the dictionary and carry
     /// properties), keeping the window allocation.
     pub fn restart(&mut self) {

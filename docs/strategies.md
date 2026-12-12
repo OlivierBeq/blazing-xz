@@ -141,6 +141,7 @@ below handles.
 | A non-generic entry point, so the hot loop is always compiled with this crate's settings | no change for callers built at `opt-level 3`; protects callers built lower |
 | Integrity check of a chunk above 384 KiB of output computed in pieces of 256 KiB while it is decoded (the loop stops between two symbols and hands the finished bytes to the check), in a copy of the loop of its own; the consumer still gets a chunk only once it has decoded without error. A high-ratio chunk holds 2 MiB, the size of the core's second-level cache, so a check after the decode fetches most of it from further away | about 1.03 on each high-ratio file: the check of 3 GiB of `tsv-100M` takes 0.042 s instead of 0.096 s. Piece sizes from 64 to 512 KiB are equal |
 | A decoder starts with a 64 KiB window on the heap and moves to the real window when the output outgrows it. Mapping the real window and writing its first byte costs about 36 us, because the system clears a whole 2 MiB page | a decode of 1 KiB of output takes 10 us instead of 48, 9 KiB 62 instead of 100; equal from 100 KiB on |
+| The sequential decoder keeps the decoder of a block (its window) for the next block with the same dictionary size, as the parallel decoder does | files written in blocks of 64 KiB: 1.07 to 1.17; 256 KiB: 1.02 to 1.05; 1 MiB or more: nothing |
 
 <a id="worked-several-cores"></a>
 
