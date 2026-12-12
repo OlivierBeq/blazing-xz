@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use blazing_xz::direct::Direct;
 use blazing_xz::par::{decompress_parallel, ParOptions};
 use blazing_xz::{detect_format, read_layout, CheckKind, Error, FileInput, Format, Options, ReadAt, Reader, ReaderOptions};
 use pyo3::buffer::PyBuffer;
@@ -354,6 +355,33 @@ fn run_decode(
     }
 }
 
+/// A new uninitialised `bytes` object of `len` bytes and the address of its storage.
+fn new_bytes(py: Python<'_>, len: usize) -> Option<(Bound<'_, PyBytes>, usize)> {
+    let len = isize::try_from(len).ok()?;
+    // SAFETY: a new uninitialised object; callers write every byte before returning it.
+    unsafe {
+        let p = ffi::PyBytes_FromStringAndSize(std::ptr::null(), len as ffi::Py_ssize_t);
+        let obj = Bound::from_owned_ptr_or_err(py, p).ok()?;
+        Some((
+            obj.cast_into_unchecked::<PyBytes>(),
+            ffi::PyBytes_AsString(p) as usize,
+        ))
+    }
+}
+
+/// A new `bytes(len)` object and the address of its storage; `None` if it is shared
+/// (Python caches empty and single-byte `bytes`) or cannot be allocated.
+fn zeroed_bytes(py: Python<'_>, len: usize) -> Option<(Bound<'_, PyBytes>, usize)> {
+    if len < 2 {
+        return None;
+    }
+    let obj = py.get_type::<PyBytes>().call1((len,)).ok()?;
+    let obj = obj.cast_into::<PyBytes>().ok()?;
+    // SAFETY: `obj` is a `bytes` object, which the two calls only look at.
+    let (refs, ptr) = unsafe { (ffi::Py_REFCNT(obj.as_ptr()), ffi::PyBytes_AsString(obj.as_ptr())) };
+    (refs == 1 && !ptr.is_null() && obj.as_bytes().len() == len).then_some((obj, ptr as usize))
+}
+
 /// Decompresses a bytes-like object holding `.xz`, `.lzma` or `.lz` data; see
 /// `blazing_xz.decompress`.
 #[pyfunction]
@@ -372,29 +400,39 @@ fn decompress<'py>(
         lzip_trailing_data,
     };
 
-    // With the size known, the output is decoded straight into the `bytes` object. A size
-    // too large to allocate is not trusted (the data may be corrupt): the output then grows
-    // as it is decoded, and the decoder says what is wrong.
-    if let Some(len) = declared_size(input).and_then(|n| isize::try_from(n).ok()) {
-        // SAFETY: `PyBytes_FromStringAndSize` with a null source returns a new, uninitialised
-        // object (or null with an exception set); its storage is written below through raw
-        // pointers only, and the object is returned only once every byte is written.
-        let fixed = unsafe {
-            let p = ffi::PyBytes_FromStringAndSize(std::ptr::null(), len as ffi::Py_ssize_t);
-            match Bound::from_owned_ptr_or_err(py, p) {
-                Ok(obj) => Some((
-                    obj.cast_into_unchecked::<PyBytes>(),
-                    ffi::PyBytes_AsString(p) as usize,
-                )),
-                Err(_) => None,
-            }
-        };
-        if let Some((obj, ptr)) = fixed {
+    // An `.xz` file without filters is decoded straight into the `bytes` object
+    // (`blazing_xz::direct`), unless several threads can share it.
+    let one_thread = |d: &Direct| threads_of(threads) == 1 || d.parts(ParOptions::default().min_task_out) <= 1;
+    if let Some(direct) = Direct::new(input).filter(one_thread) {
+        let len = direct.size();
+        if let Some((obj, ptr)) = zeroed_bytes(py, len) {
             // Written once, front to back: ask for huge pages.
-            blazing_xz::prefer_huge_pages(ptr as *const u8, len as usize);
+            blazing_xz::prefer_huge_pages(ptr as *const u8, len);
+            let mut signals = Signals::new();
+            let res = py.detach(|| {
+                // SAFETY: the storage of the new object, which nothing else refers to yet.
+                let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+                direct.decode(out, opts.memlimit_bytes, &mut |done| signals.poll(done))
+            });
+            if let Some(e) = signals.err {
+                return Err(e);
+            }
+            // On error the object is dropped here: Python never sees its bytes.
+            res.map_err(|e| from_error(py, e))?;
+            return Ok(obj);
+        }
+    }
+
+    // With the size known, the output is written into the `bytes` object as it is decoded.
+    // A size too large to allocate is not trusted (the data may be corrupt): the output
+    // then grows as it is decoded, and the decoder says what is wrong.
+    if let Some(len) = declared_size(input).and_then(|n| usize::try_from(n).ok()) {
+        if let Some((obj, ptr)) = new_bytes(py, len) {
+            // Written once, front to back: ask for huge pages.
+            blazing_xz::prefer_huge_pages(ptr as *const u8, len);
             let mut out = Out::Fixed {
                 ptr,
-                len: len as usize,
+                len,
                 pos: 0,
                 overflow: false,
             };
