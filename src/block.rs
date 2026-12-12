@@ -393,8 +393,10 @@ impl BlockDecoder {
             None if force || !simd => (None, *top),
             None => return,
         };
+        let sh = vec![0; bytes];
+        crate::winbuf::prefer_huge_pages(sh.as_ptr(), sh.len());
         let mut s = Box::new(Shadowed {
-            sh: vec![0; bytes],
+            sh,
             off: 0,
             code: Code::new(&by_code),
             hash,

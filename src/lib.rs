@@ -59,6 +59,8 @@ pub mod reader;
 #[doc(hidden)]
 pub mod scan;
 mod winbuf;
+#[doc(hidden)]
+pub use winbuf::prefer_huge_pages;
 
 use std::io::Write;
 

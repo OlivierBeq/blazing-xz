@@ -390,6 +390,8 @@ fn decompress<'py>(
             }
         };
         if let Some((obj, ptr)) = fixed {
+            // Written once, front to back: ask for huge pages.
+            blazing_xz::prefer_huge_pages(ptr as *const u8, len as usize);
             let mut out = Out::Fixed {
                 ptr,
                 len: len as usize,
