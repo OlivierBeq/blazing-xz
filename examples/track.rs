@@ -3,8 +3,12 @@
 //! `xz_native::XzReader` (4 MiB buffer) instead.
 //!
 //! `--stats` prints every round's time and the system's counters on stderr.
+//! `--out=MODE` keeps the whole output in memory: `keep` (`decompress_slice` into a buffer of
+//! the final size), `grow` (into a growing `Vec`) or `direct` (`decompress_to_vec`); beyond
+//! MAX_MIB only the leading chunks that fit. `--threads=N`: `keep` and `grow` in parallel.
 //!
 //! Usage: cargo run --release --example track -- FILE.xz MAX_MIB ROUNDS [--ref] [--stats]
+//!        [--out=keep|grow|direct] [--threads=N]
 
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -129,12 +133,98 @@ fn clock_ghz() -> Option<f64> {
     }
 }
 
+/// A buffer of the final size, filled front to back.
+struct Fixed {
+    buf: Vec<u8>,
+    pos: usize,
+}
+impl Write for Fixed {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.buf.get_mut(self.pos..self.pos + b.len()).ok_or_else(|| std::io::Error::other("more output than declared"))?.copy_from_slice(b);
+        self.pos += b.len();
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The leading chunks of the first block that fit in `cap` bytes, decoded as
+/// `decompress_to_vec` does.
+fn direct_prefix(data: &[u8], cap: usize) -> Vec<u8> {
+    use blazing_xz::block::BlockDecoder;
+    let layout = blazing_xz::read_layout(data).expect("layout");
+    let b = &layout.blocks[0];
+    let mut out = vec![0u8; cap];
+    blazing_xz::prefer_huge_pages(out.as_ptr(), cap);
+    let mut dec = BlockDecoder::without_window(b.dict_size, u64::MAX).expect("decoder");
+    let mut ck = blazing_xz::check::Checker::new(b.check);
+    let (mut off, end) = (b.payload_off as usize, (b.payload_off + b.payload_len) as usize - 1);
+    let mut pos = 0;
+    while off < end {
+        let hdr = blazing_xz::scan::parse_header(&data[off..end]).expect("chunk header").expect("a chunk");
+        let (start, len) = (off + hdr.header_len as usize, hdr.unpacked as usize);
+        if cap - pos < len {
+            break;
+        }
+        let seen = dec.decode_at_pieces(&hdr, &data[start..], &mut out, pos, Some(&mut |piece: &[u8]| ck.update(piece))).expect("decode");
+        ck.update(&out[pos + seen..pos + len]);
+        pos += len;
+        off = start + hdr.packed as usize;
+    }
+    out.truncate(pos);
+    out
+}
+
+/// One decode for `--out`, returning the output.
+fn decode_keeping(mode: &str, data: &[u8], threads: usize, limit: usize) -> Vec<u8> {
+    use blazing_xz::par::{decompress_parallel, ParOptions};
+    let par = ParOptions { threads, ..ParOptions::default() };
+    let opts = blazing_xz::Options::default();
+    let size = blazing_xz::read_layout(data).expect("layout").uncompressed_size() as usize;
+    let whole = size <= limit;
+    assert!(whole || (threads == 1 && mode != "grow"), "a part of a file: keep or direct, on one thread");
+    match mode {
+        "keep" => {
+            let mut out = Fixed { buf: vec![0u8; size.min(limit)], pos: 0 };
+            blazing_xz::prefer_huge_pages(out.buf.as_ptr(), out.buf.len());
+            if threads > 1 {
+                decompress_parallel(data, par, &mut |b| out.write_all(b)).expect("decode");
+            } else {
+                match blazing_xz::decompress_slice(data, &mut out, opts) {
+                    Ok(_) => {}
+                    // The first chunk that does not fit ends the decode of a part.
+                    Err(blazing_xz::Error::Io(_)) if !whole => {}
+                    Err(e) => panic!("decode failed: {e}"),
+                }
+            }
+            assert!(out.pos == size || !whole);
+            out.buf.truncate(out.pos);
+            out.buf
+        }
+        "grow" => {
+            let mut out = Vec::new();
+            if threads > 1 {
+                decompress_parallel(data, par, &mut |b| out.write_all(b)).expect("decode");
+            } else {
+                blazing_xz::decompress_slice(data, &mut out, opts).expect("decode");
+            }
+            out
+        }
+        "direct" if whole => blazing_xz::decompress_to_vec(data, opts).expect("decode"),
+        "direct" => direct_prefix(data, limit),
+        other => panic!("unknown --out mode: {other}"),
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let limit = a[2].parse::<usize>().unwrap() << 20;
     let rounds: usize = a[3].parse().unwrap();
     let reference = a[4..].iter().any(|s| s == "--ref");
     let stats = a[4..].iter().any(|s| s == "--stats");
+    let out_mode = a[4..].iter().find_map(|s| s.strip_prefix("--out="));
+    let threads: usize = a[4..].iter().find_map(|s| s.strip_prefix("--threads=")).map_or(1, |n| n.parse().expect("thread count"));
     let data = std::fs::read(&a[1]).expect("read input");
     let mut buf = vec![0u8; 4 << 20];
     let mut counters = if stats { Counters::open() } else { Counters { hardware: Vec::new() } };
@@ -146,7 +236,12 @@ fn main() {
         let before = if stats { counters.read() } else { Reading::default() };
         let t = Instant::now();
         let mut total = 0;
-        if reference {
+        // Dropped after the clock is read.
+        let mut kept = Vec::new();
+        if let Some(mode) = out_mode {
+            kept = decode_keeping(mode, &data, threads, limit);
+            total = kept.len();
+        } else if reference {
             let mut rdr = xz_native::XzReader::new(&data[..]);
             while total < limit {
                 let n = rdr.read(&mut buf).expect("xz-native read");
@@ -164,6 +259,7 @@ fn main() {
             total = sink.seen;
         }
         let seconds = t.elapsed().as_secs_f64();
+        drop(kept);
         let mut gained = Reading::default();
         if stats {
             let after = counters.read();

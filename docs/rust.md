@@ -13,7 +13,7 @@ It needs Rust 1.89 or newer and has one dependency, [`xz-native`](https://crates
 slower without optimisations.
 
 - [Read: `Reader`](#reader)
-- [Write to any `Write`: `decompress`, `decompress_slice`, `decompress_file`](#push)
+- [Write to any `Write`, or keep the output: `decompress`, `decompress_slice`, `decompress_file`, `decompress_to_vec`](#push)
 - [Decode in parallel: `par`](#parallel)
 - [Inspect a file: `read_layout` and `detect_format`](#inspect)
 - [Errors](#errors)
@@ -68,7 +68,7 @@ returned by the reads before it.
 
 <a id="push"></a>
 
-## Write to any `Write`: `decompress`, `decompress_slice`, `decompress_file`
+## Write to any `Write`, or keep the output: `decompress`, `decompress_slice`, `decompress_file`, `decompress_to_vec`
 
 The same decoders, on the calling thread (plus one read-ahead thread for
 `decompress_file`), writing to any `std::io::Write`. Each returns the number of bytes written.
@@ -94,6 +94,23 @@ for `[u8]` and for `FileInput`, a file opened with `FileInput::open`).
 
 `Options` has `memlimit_bytes` and `lzip_trailing_data`, as in `ReaderOptions`. These functions
 are always sequential; for several threads, use `Reader` or `par`.
+
+To keep the whole output in memory, use `decompress_to_vec` rather than a `Vec` as the
+`Write`:
+
+```rust
+let compressed = std::fs::read("table.tsv.xz")?;
+let table: Vec<u8> = blazing_xz::decompress_to_vec(&compressed, blazing_xz::Options::default())?;
+```
+
+An `.xz` file states the size of its output, so the vector is allocated once and the file is
+decoded straight into it: the vector serves as the decoder's window, and no byte is written
+twice. Against `decompress_slice` into a vector, that is 1.01 to 1.05 times as fast on most
+files and 1.08 to 1.11 on tables that compress 40:1 or more (see
+[benchmarks.md](benchmarks.md#keeping-the-output)). Files with a damaged container or with a
+delta or BCJ filter, and `.lzma` and `.lz` input, are decoded as by `decompress_slice`; the
+result and the errors are the same either way, and on error no output is returned. The
+function uses one thread.
 
 <a id="parallel"></a>
 

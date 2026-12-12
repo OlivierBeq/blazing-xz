@@ -14,6 +14,7 @@ reached this speed is described in [strategies.md](strategies.md).
 - [One thread](#one-thread)
   - [Against xz-native](#one-thread-against-xz-native)
   - [All test files](#all-test-files)
+- [Keeping the output](#keeping-the-output)
 - [Python](#python)
 - [Several threads](#several-threads)
   - [Files with many blocks](#files-with-many-blocks)
@@ -31,6 +32,7 @@ reached this speed is described in [strategies.md](strategies.md).
 |---|---|
 | One thread, against `xz-native` | 1.15× to 1.55× faster |
 | Python, against the `lzma` module | about 1.7× faster |
+| Whole output kept in memory: decoded straight into the buffer, against copied into it chunk by chunk | 1.01× to 1.11× faster |
 | Files with many blocks (`xz -T0`), 4 and 8 threads | as fast as `xz-native` with the same threads, or up to 8% faster |
 | One block with 285 dictionary resets, 4 / 8 / 16 threads | 3.9× / 7.1× / 10.5× the speed of one thread |
 | `.lzma` and `.lz` files, against `xz-native` | 1.02× to 1.22× faster |
@@ -112,6 +114,15 @@ decode, the frequency, and the instruction and cycle counts if there are any.
 A change that can be switched while the program runs (an environment variable read outside
 the decode loop) is best compared inside one binary: two builds of the same decode loop can
 differ by up to 2% only because the loop landed at another address.
+
+`track` drops the output, as a caller that streams it elsewhere does. What a caller pays who
+keeps the whole output in memory is timed by `track FILE.xz MIB ROUNDS --out=MODE`, which
+decodes the whole file (or, of a file whose output is above `MIB`, the leading chunks that
+fit) into memory allocated anew in every round: `keep` (the streaming
+decoder writing into a buffer of the final size), `grow` (into a vector that grows) or
+`direct` (`decompress_to_vec`); `--threads=N` selects the parallel decoders. The modes are in
+one binary, so they are compared by running that binary in turns (see
+[Keeping the output](#keeping-the-output)).
 
 <a id="commands"></a>
 
@@ -244,6 +255,50 @@ by several percent either way; the totals are what count. Seconds.
 
 On a slow filesystem, the read-ahead thread decodes the 14 files 1.65× faster than
 `xz-native`. On a local disk, the read-ahead thread brings no measurable gain.
+
+<a id="keeping-the-output"></a>
+
+## Keeping the output
+
+The figures above are for output that is passed on. A caller that keeps the whole output in
+one buffer (a `Vec`, a Python `bytes` object) also pays for that buffer: the system clears
+its memory as it is first written, and until `decompress_to_vec` every chunk was decoded in
+the decoder's window and then copied into it. `decompress_to_vec` and the Python `decompress`
+decode an `.xz` file straight into the buffer (see
+[strategies.md](strategies.md#worked-input-output)), which removes the copy.
+
+One thread, one binary run in turns, seconds: the synthetic files (see
+[Other processors](#other-processors); best of 12 decodes) and six real files (best of 6
+decodes, or of 9 for the two high-ratio tables, of which only the first 3 GiB of output fit
+in memory). "Copied" is `decompress_slice` into a buffer of the final size (the better of two
+runs of it, which differ by up to 1.2%), "direct" is `decompress_to_vec`, "discarded" is the
+standard timing.
+
+| File | Copied | Direct | Discarded | Direct against copied |
+|---|---:|---:|---:|---:|
+| `csv-synth` | 0.825 | 0.818 | 0.803 | 1.01× |
+| `text-synth` | 0.517 | 0.493 | 0.488 | 1.05× |
+| `vec-synth` | 0.541 | 0.521 | 0.529 | 1.04× |
+| `hr-synth` | 0.656 | 0.593 | 0.534 | 1.11× |
+| `sdf-synth` | 0.480 | 0.463 | 0.463 | 1.04× |
+| `tsv-57M` | 1.300 | 1.252 | | 1.04× |
+| `tsv-210M` | 4.451 | 4.391 | | 1.01× |
+| `tsv-435M` | 8.724 | 8.337 | | 1.05× |
+| `sdf-457M` | 13.20 | 12.69 | | 1.04× |
+| `tsv-100M`, first 3 GiB | 2.040 | 1.885 | 1.641 | 1.08× |
+| `tsv-121M`, first 3 GiB | 2.070 | 1.896 | 1.646 | 1.09× |
+
+Decoded straight into the buffer, most files cost what they cost when the output is dropped.
+The exception is the tables that compress 40:1 or more: their output is produced at almost
+2 GB/s, and the time the system takes to clear the new memory of the buffer then shows (11
+to 15% of the decode).
+
+A caller that allows several threads gets the same decode when the file has a single part
+(one block without dictionary resets, which is what `xz` writes by default): against the
+parallel decoder with its one task, 1.02 to 1.09 times as fast on the same files. Files with
+several parts go to the parallel decoder, whose calling thread copies the parts into the
+buffer while the others decode. Decoding each part straight into the buffer was tried and is
+not kept: see [strategies.md](strategies.md#failed-input-output).
 
 <a id="python"></a>
 

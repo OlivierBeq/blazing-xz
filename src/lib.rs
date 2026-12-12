@@ -5,6 +5,7 @@
 //!   parts of an `.xz` file.
 //! - [`decompress`], [`decompress_slice`], [`decompress_file`]: the same decoders on the
 //!   calling thread, writing to any [`Write`].
+//! - [`decompress_to_vec`]: the whole output of a file in memory, as a vector.
 //! - [`par`]: the parallel `.xz` decoder behind [`ReaderOptions::threads`].
 //! - [`read_layout`] and [`detect_format`]: what a file holds, without decoding it.
 //!
@@ -23,10 +24,9 @@
 //! ```
 //!
 //! ```no_run
-//! use blazing_xz::{decompress_file, decompress_slice, Options};
+//! use blazing_xz::{decompress_file, decompress_to_vec, Options};
 //!
-//! let mut out = Vec::new();
-//! decompress_slice(&std::fs::read("table.tsv.xz")?, &mut out, Options::default())?;
+//! let table: Vec<u8> = decompress_to_vec(&std::fs::read("table.tsv.xz")?, Options::default())?;
 //!
 //! let mut dst = std::io::BufWriter::new(std::fs::File::create("table.tsv")?);
 //! decompress_file("table.tsv.xz", &mut dst, Options::default())?;
@@ -44,6 +44,8 @@ pub mod block;
 pub mod check;
 #[doc(hidden)]
 pub mod container;
+#[doc(hidden)]
+pub mod direct;
 #[doc(hidden)]
 pub mod filter;
 #[doc(hidden)]
@@ -123,6 +125,18 @@ fn decompress_any<S: pipe::Src>(
 /// As [`decompress`] for input already in memory: chunks are decoded where they lie.
 pub fn decompress_slice<W: Write>(input: &[u8], out: &mut W, opts: Options) -> Result<u64> {
     decompress_any(&mut pipe::SliceSrc(input), opts, &mut |b| out.write_all(b))
+}
+
+/// Decompresses `input`, a whole `.xz`, `.lzma` or `.lz` file in memory, and returns the
+/// output; errors are those of [`decompress_slice`]. An `.xz` file without delta or BCJ
+/// filters is decoded straight into a vector allocated once at its stated size.
+pub fn decompress_to_vec(input: &[u8], opts: Options) -> Result<Vec<u8>> {
+    if let Some(res) = direct::Direct::new(input).and_then(|d| d.to_vec(opts.memlimit_bytes)) {
+        return res;
+    }
+    let mut out = Vec::new();
+    decompress_slice(input, &mut out, opts)?;
+    Ok(out)
 }
 
 /// As [`decompress`] for a file, read ahead of the decoder on a second thread.
