@@ -285,6 +285,10 @@ arithmetic decoders (video codecs, papers and their code).
 | Matched-literal table in a 4-bit packed decode loop | not needed: far reads go through the shadow and the byte loop, which has the table |
 | Consumed input evicted from the caches after each chunk (`clflush`), so dead lines do not displace the window; also with the shadow when the input is one array in memory | noise |
 | Idle cores keeping slices of the window in their private caches ("L2 farm") | `tsv-210M` 0.62 with 12 helpers, 0.9 to 1.0 with 4 |
+| The check of written output folded in steps of 512 bytes inside the decode loop, at the literal that waits for a far match or at every match end, to use the wait | `tsv-100M` 0.94 to 0.96, `tsv-57M` 0.99, `sdf-457M` 0.99. Without any check at all the gain would be 1.017 / 1.011 on `tsv-100M` / `tsv-57M`, and inside the loop the check costs 4.9% of `tsv-100M` against 1.8% standing alone |
+| Output position prefetched for writing, 256 bytes or 4 KiB ahead | noise |
+| A 5-bit shadow (31 byte values) for files the 4-bit one does not suit | not built: the whole source of a far match is within the 31 most frequent values for 60% of far matches on `tsv-57M` and 90% on `sdf-457M`, and the shadow's rule needs 94% |
+| Prefetch of a far source from the raw quotient of the direct-bit division, before its correction | already so in the compiled code: the address is taken four operations after the division, and the correction is a predicted branch |
 
 <a id="failed-context-bytes"></a>
 
@@ -341,6 +345,14 @@ of the time.
 | Far copy with one unconditional 16-byte copy first | under 1% |
 | `is_match` decoded at the end of each symbol kind | 0.99 to 1.00 |
 | A new near-copy routine; anything for `n <= DIRECT_LOOP_MAX` or the division checks | not built: bounded by the table at 1,043, 199 and 134 mispredictions per chunk |
+| The next multiply of both successors computed before the branch on `is_match` (the first literal bit, and `is_rep`), written in `asm!` so that the compiler cannot sink them: after a misprediction the next bit's bound is ready | micro-benchmark 1.00 to 1.05; `csv-synth` 1.014, `tsv-57M` 1.002, `tsv-210M` 1.014, with an identical baseline copy at 0.995, 1.001, 1.013: noise. With the bound of the normalised range precomputed too, or extended to the successors of `is_rep`: 0.96 to 0.99 |
+| The loop's constants timed on SD-format text and on high-ratio tables: no direct-bit loop, the high length trees by select (match, rep or both), 0, 1, 3 or 4 literal bits by branch, deferral from 64 KiB or not at all | no value gains 2% on a class of files without losing on another. Four literal bits by branch: `sdf-457M` 1.02, `tsv-57M` 0.97. Match high tree by select: whole `tsv-716M` 0.93 to 0.96. No direct-bit loop: whole `tsv-716M` 0.97 |
+| Branch or select chosen at run time, per length-tree bit, from how undecided its counter is (all length trees, or the high trees only) | `csv-synth` 0.98, `tsv-57M` 0.99, `tsv-210M` 1.00, `tsv-100M` 1.01: noise. A second form of a tree step also makes the compiler stop unrolling the trees, so every level shares one branch address |
+| Low length tree's last level by select with both slot-tree roots preloaded, on top of the constant slot coder | `csv-synth` noise, 1% behind on the tables |
+| `rep movsb` for the far copy, which has no loop exit to mispredict | `csv-synth` 0.995, `tsv-57M` 0.999, `tsv-210M` 0.996, `tsv-100M` 0.994: noise |
+| One copy of the `is_match`, `is_rep` and length-choice branches per LZMA state, so that each state has its own branch address | not built. On recorded outcomes the best fixed guess per site and state is wrong 0 to 3 points less often than the model predictor (`is_match`: 30.9% against 33.8% on `tsv-57M`, 30.4 against 30.3 on `sdf-457M`): 0.2 to 0.6% of the time at best |
+| `is_rep` and the bit after it by select, then one dispatch (one misprediction per match instead of two) | not built: saves at most 0.5 to 1.1% on `tsv-100M` and costs 0.9 to 1.9% in selects |
+| The step after `is_match` decoded by select before the branch on `is_match`, so that a misprediction costs one step less | not built: at most 2 cycles per symbol, and it turns two bits decoded by a well-predicted branch into selects, which lost wherever it was measured |
 
 <a id="failed-input-output"></a>
 
@@ -493,6 +505,10 @@ produces it.
 | Eight classes of files side by side (float CSV, text tables, numeric tables, SD-format text, high-ratio tables) | all use `lc=3, lp=0, pb=2`, one block, one dictionary reset. 2.7 to 3.3 ns per modelled bit everywhere (2.2 on `csv-synth`); modelled bits, far reads and output bytes explain each file's time within 6%, so no class has a hot path of its own. Work per output byte is 1 to 2% of the time on ordinary files, 8 to 11% on high-ratio files |
 | CRC64 speed by where the data are | 73 GiB/s from the two nearest caches, 57 from the third, 23 from memory (the implementation folds with 256-bit carry-less multiplies) |
 | How often a normalisation falls in a select-form tree | every 18.4 bits in plain literals, 10.4 to 10.8 in slot and reverse trees, 8.0 in the align tree. In literal trees the mispredicted ones cost about 0.75 cycles per bit |
+| What follows a far match (six files) | a literal 41 to 74% of the time, a short rep under 0.02%, another match otherwise; half or more of the literals that wait follow a match from 16 to 64 MiB back |
+| How much work hides in a far wait | a chain of register operations inserted after the two bytes are requested costs +1% at 48 cycles, +7 to 9% at 200 and +47 to 77% at 800: about half of 200 cycles is hidden. The same 200 cycles at a match end without a far wait cost 17%. Only light work bound by latency hides, and only behind a real miss |
+| Counters stuck at an end of their range (31 or 2017, where an update leaves them unchanged) | a third of all modelled bits are decoded at such a counter and have the value it expects: `csv-synth` 36%, `tsv-210M` 31%, `tsv-100M` 32%, `tsv-57M` 16%. The first four bits of a literal nearly always, on text of digits. A step without the multiply for them: see [literals](#failed-literals) |
+| `is_match` guessed from its own counter against the model predictor | wrong 27 to 31% of the time against 30 to 38%; on `tsv-100M` 11% against 16%. The counter is as good or better at nearly every site |
 | Sampling profile of the first 3 GiB of `tsv-3.4G` | 18.9% of samples on the store of the far copy (the wait for the source), 6.0% in the direct-bit division, 6.0% in normalisation |
 | Memory bound: the same chunks decoded again at once, sources still in cache | time 0.76 for `tsv-3.4G`, 0.77 for `tsv-210M`, 0.89 for `tsv-57M`, 0.94 for `csv-388M` (that 6% is the trained branch predictor) |
 | Bound: no window access at all (context bytes replayed from a recording) | 1.04 / 1.35 / 1.50 |
@@ -519,6 +535,9 @@ produces it.
 | Is the decode thread on a slow core? | no: all virtual CPUs tried run at performance-core speed (about 5.4 GHz) |
 | Hardware counters | not available under WSL2 on this processor: the hypervisor reports no counters to the guest on Intel processors with two kinds of cores, whatever the guest kernel, and has no setting for it (the lead: [not tried yet](#open-leads)) |
 | Timing instrument: several builds in one process, interleaved segment by segment on chunks restored from snapshots | spread 0.09% instead of 0.7%. Traps: the same code decoding the same data twice is 1.8% faster the second time, and variants that compile to identical code show a false gain |
+| Clock frequency from one decode to the next | 5.02 to 5.49 GHz on this machine (measured with a loop of one cycle per turn): one more reason to compare interleaved runs only |
+| How well processors learn a repeated test | published measurements: 5,000 (Intel), 10,000 (Apple) to 30,000 (AMD Zen 5) random branch outcomes are learned perfectly when the same sequence is replayed, which is why gains of a micro-benchmark that replays recorded data shrink or vanish on files |
+
 <a id="built-not-timed"></a>
 
 ### Built, not timed: other processors
