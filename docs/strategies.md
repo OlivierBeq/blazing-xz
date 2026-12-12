@@ -235,6 +235,7 @@ arithmetic decoders (video codecs, papers and their code).
 | Next literal's root counter loaded inside a matched literal | 0.98 / 0.98 / 0.98 |
 | Branch on a literal bit when its counter is nearly certain (first 4 bits; also on all 8 bits, on slot bits, or only for an unbroken run from the root) | 1.00 / 1.01 / 1.02, but 5 to 7% slower on a binary file |
 | Three leading literal bits by branch | `csv-388M` 0.985 |
+| The four leading bits of a matched literal decoded without the multiply when all their counters are stuck at 31 or 2017 (how often: [measurements](#measurements)): the bit is the one the counter expects and the bound a shift and a subtraction, 3 or 4 cycles per step in a micro-benchmark against 6. Tried at every matched literal, only while a hit counter stays high, or in a second copy of the loop chosen per chunk from the hit rate of the last chunk it decoded (7 in 8 or more; one chunk in 16 as a probe) | Always or behind the hit counter: `csv-synth` 1.03 to 1.06 and `tsv-210M` 1.01 to 1.04, but `tsv-57M` 0.94 to 0.99, `sdf-457M` 0.97, whole `tsv-716M` 0.97. Second copy of the loop: `csv-synth` 1.04 to 1.05, and on the real files, against the same code without it, `tsv-2.2G` 1.018, `tsv-121M` 1.014, `tsv-210M` 1.010, `tsv-57M` 0.987, `tsv-750M` 0.991, `sdf-457M` 0.992, `sdf-520M` 0.994, five others within 0.4% and the two largest not faster; the sum over the files differs by 0.3%: noise. The test costs wherever it fails: what it gains on tables of digits it loses on text |
 
 <a id="failed-direct-bits"></a>
 
