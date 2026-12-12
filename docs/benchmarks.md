@@ -88,10 +88,30 @@ The output is counted and discarded unless stated, and every integrity check is 
    name. `track` decodes the first part of a file several times in one process and prints the
    best time.
 2. Run `benchmarks/compare.py` on the folder of binaries. It runs every build on every file,
-   6 decodes per process, and repeats the whole set several times in turn, keeping the best.
-3. Add an identical copy of the baseline binary. The spread between the two copies shows the
-   noise of that run: about 1% on a quiet machine, up to 4% with other jobs running. A
-   difference smaller than that spread is no difference.
+   6 decodes per process, and repeats the whole set several times in turn, each time
+   starting with another build, keeping the best.
+3. Add an identical copy of the baseline binary. `compare.py` finds the builds that have the
+   same bytes and prints how far apart their best times are: the noise of that run, about 1%
+   on a quiet machine, up to 4% with other jobs running. A relative speed inside that noise,
+   or within 1%, is marked `~`: it is no difference.
+4. Read the lines under the table before trusting it:
+   - how far the median and the mean decode were above the best one. Disturbances only add
+     time, so the times of one build pile up just above a floor and trail off far above it;
+     the best time is that floor, and a large gap means a busy machine (add passes);
+   - the clock frequency after the decodes, measured with a loop of one cycle per turn: a
+     laptop that heats up runs later builds slower;
+   - the instructions per output byte, where the system counts them (Linux with hardware
+     counters; most virtual machines have none). The count is the same in every run. Two
+     builds that differ in time but not in instructions differ by where their code was
+     placed, not by what it does.
+
+`track FILE.xz MIB ROUNDS --stats` prints these figures for one build: every decode's time,
+the share of the time spent on a processor, the forced switches and page faults of the best
+decode, the frequency, and the instruction and cycle counts if there are any.
+
+A change that can be switched while the program runs (an environment variable read outside
+the decode loop) is best compared inside one binary: two builds of the same decode loop can
+differ by up to 2% only because the loop landed at another address.
 
 <a id="commands"></a>
 
