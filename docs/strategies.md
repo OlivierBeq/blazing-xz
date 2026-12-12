@@ -34,6 +34,7 @@ worked and what did not. The test files are described in
   - [Outside the project's scope](#failed-out-of-scope)
 - [What limits speed now](#limits)
   - [Measurements behind the decisions](#measurements)
+  - [Not tried yet](#open-leads)
 
 <a id="reading"></a>
 
@@ -187,6 +188,9 @@ arithmetic decoders (video codecs, papers and their code).
 | Normalisation decided before the multiply ends, from per-counter thresholds | micro-benchmark 17.5 cycles per bit against 10.8 |
 | Normalisation's rare path out of line (`cold_path()`, as profile-guided optimisation lays it out, or a stub in assembly per site) | noise |
 | Normalisation by select only at the sites where it mispredicts most (align bits, `is_match`, `is_rep`) | noise, although those tests mispredict 10 to 14% of the time |
+| Branch-free normalisation with the shift count selected alongside the range: comparing `bound` with `2^24` and `range - 2^24`, both ready before the multiply ends, tells whether each next range needs normalising, so the count (11, or 3) is selected by the bit and the shifts of `range` and `code` leave the chain | micro-benchmark 0.76 to 0.87 of the current step; with masks in place of selects 0.78 to 0.89. Seven cycles on paper, but the bare recurrence measures 9.0 against 6.7: ten operations on ports 0 and 6 instead of six. No six-cycle form was found: after `bound` the 1-arm needs a subtraction, a shift and two selects |
+| The same step with its avoidable costs removed (constants in registers so that every select is register to register, input advanced without reading a high-byte register), in the align tree, the align and reverse trees, or those and the distance-slot tree | micro-benchmark 0.87 to 0.97 of the current step on irregular input (0.3 to 0.4 cycle per bit behind in the align tree, 1.2 in literals). In the decoder: `csv-synth` 0.968 to 0.976 with the baseline copy at 0.996; the other files within the spread of the run. Literal trees not built |
+| Checking those failed steps for slow shifts (see [measurements](#measurements)) | none of them has the pattern: every shift input there is the output of a select, an exclusive-or or a zero-extension, which clear it. The extra two cycles shrink when one of the competing selects is removed: port contention, as measured |
 | First three bits of every symbol without branching on its kind | 0.93 / 0.96 / 0.88 |
 | Branch instead of select per bit on literal, distance-slot or low distance trees | 0.89 to 1.00 |
 | Select instead of branch on every length-tree level, on the model's greedy set of 14 levels, or with match low level 2 added | slice up to 1.03, but `csv-388M` 0.99 to 1.00: the processor predicts some of those levels better than the model does |
@@ -356,8 +360,12 @@ of the time.
 |---|---|
 | No LTO, thin LTO, 16 codegen units, `opt-level` 2 or `s` | equal or up to 12% slower |
 | `panic = "abort"`, inlining thresholds, code alignment | noise |
-| Build for the native CPU | 0.97 / 0.96 / 0.98 |
-| Profile-guided optimisation | `csv-388M` 0.94 to 0.97; TSV files noise |
+| Build for the native CPU | 0.97 / 0.96 / 0.98. The range coder steps come out the same; AVX adds a wide copy loop and a `vzeroupper` before every call, and the processor's tuning model turns on run-time loop unrolling (15% more instructions) |
+| One processor feature at a time (`bmi1`, `bmi2`, `lzcnt`, `movbe`, `popcnt`, `avx2`), or the `x86-64-v2` / `v3` levels | 0.96 to 1.02 on `csv-synth` / `tsv-57M` / `tsv-210M`, none above noise on all three; `avx2` alone `csv-synth` 0.98, `tsv-57M` 1.00, `tsv-210M` 0.96 |
+| Profile-guided optimisation | `csv-388M` 0.94 to 0.97; TSV files noise. It does not turn selects into branches: it moves about 70 of the 82 normalisation blocks out of line and nearly doubles the stack references. With block placement switched off it is back at the baseline, no faster |
+| Post-link layout with BOLT (profile from an instrumented run): block order, function order, hot and cold splitting | 0.98 to 1.01: the layout profile-guided optimisation chooses |
+| Hidden code-generation options of LLVM (`-C llvm-args`): tail duplication, block placement, loop and branch alignment, instruction schedulers, machine sinking and combining, loop strength reduction | noise (seven builds with identical hot code spread by 1.4 to 1.9%). Many others leave the hot function byte-identical: the conversion of selects to branches and its thresholds, select optimisation, jump-table limits, shrink wrapping |
+| Every select forced into a branch; early if-conversion; the `pbqp` or `basic` register allocator | on `csv-synth` / `tsv-57M` / `tsv-210M`: 0.75 / 0.79 / 0.84; 0.96 / 0.98 / 0.99; 0.95 / 0.98 / 0.97 |
 | Function start address as a variable (20 layouts: linker shuffles, alignment flags) | spread 0.2 to 0.45%; no stable way to pin it |
 
 <a id="failed-helper-threads"></a>
@@ -432,7 +440,10 @@ produces it.
 | Observers, soft or marginalised decoding | the decode diverges within 0 to 2 compressed bytes |
 | Lattice or algebraic attack on the counters | the only equations need a known bit path |
 | Interleaving independent lookups (AMAC, coroutines), pointer jumping, lazy materialisation | need independent work; here the far address is known only about 35 cycles before the bytes are needed |
-| Recent literature on adaptive binary arithmetic decoding | nothing that breaks the chain on one core while staying exact for an existing format |
+| Literature on adaptive binary arithmetic decoding: vector and bit-parallel arithmetic decoding, range coders of learned-compression codecs, the decoders of VVC, AV1 and AV2, the MQ coder | nothing that breaks the chain on one core while staying exact for an existing format: interleaved rANS, static-model tables, hardware, or the selects and normalisations of the rows above |
+| The assembly decoders of 7-Zip (x64 and arm64) and the range decoder of XZ Utils; patents on decoders of several bits per cycle | nothing beyond the rows above: normalisation by branch, trees by select with the next counter preloaded, symbol kinds by branch, direct bits one at a time |
+| Other releases and decoders: the current 7-Zip, LZMA SDK and XZ Utils, the Rust ports, Fast LZMA2, lzip, LZHAM, patents on LZMA hardware | their decode steps are those of the row above. The hardware decoders of several bits per cycle enumerate every outcome with parallel sub-decoders (the "two bits per step" row) |
+| Work from computer architecture on hiding cache misses and unpredictable branches in software (runahead, control-flow decoupling, predication, telling the predictor something through return or indirect branches), newer instructions (GFNI, ADX, BMI2, `movdir64b`), superoptimisers | every miss-hiding scheme needs an address known early or independent work; a hint to the predictor needs a branch that is itself predicted; no instruction does the work of a shift, a select or a flag reader off ports 0 and 6, and no x86 processor multiplies integers in under 3 cycles |
 
 <a id="failed-out-of-scope"></a>
 
@@ -476,6 +487,7 @@ produces it.
 | Where the time goes on a high-ratio file (`tsv-100M`, first 3 GiB) | decode loop 94%, CRC64 5.5%, window slides 0.2%, shadow and hand-off under 0.1%. Decoding each chunk again at once takes 0.93 to 0.94, so all memory waits are 6 to 7%. About 80% is the range decoder, at about 14 cycles per modelled bit: such files are bound by the range decoder too |
 | Eight classes of files side by side (float CSV, text tables, numeric tables, SD-format text, high-ratio tables) | all use `lc=3, lp=0, pb=2`, one block, one dictionary reset. 2.7 to 3.3 ns per modelled bit everywhere (2.2 on `csv-synth`); modelled bits, far reads and output bytes explain each file's time within 6%, so no class has a hot path of its own. Work per output byte is 1 to 2% of the time on ordinary files, 8 to 11% on high-ratio files |
 | CRC64 speed by where the data are | 73 GiB/s from the two nearest caches, 57 from the third, 23 from memory (the implementation folds with 256-bit carry-less multiplies) |
+| How often a normalisation falls in a select-form tree | every 18.4 bits in plain literals, 10.4 to 10.8 in slot and reverse trees, 8.0 in the align tree. In literal trees the mispredicted ones cost about 0.75 cycles per bit |
 | Sampling profile of the first 3 GiB of `tsv-3.4G` | 18.9% of samples on the store of the far copy (the wait for the source), 6.0% in the direct-bit division, 6.0% in normalisation |
 | Memory bound: the same chunks decoded again at once, sources still in cache | time 0.76 for `tsv-3.4G`, 0.77 for `tsv-210M`, 0.89 for `tsv-57M`, 0.94 for `csv-388M` (that 6% is the trained branch predictor) |
 | Bound: no window access at all (context bytes replayed from a recording) | 1.04 / 1.35 / 1.50 |
@@ -488,6 +500,7 @@ produces it.
 | What a window slide by copying costs | 5.2 ms for the copy and about 95 us more for each of the next 24 chunks: 7.5 ms per slide, 1.85% of the slice |
 | The compiled select-form step, operation by operation | 21 operations per bit, 6 of them on ports 0 and 6. The binding chain on paper is the child-counter path: 13 cycles per two bits |
 | Latency of the pieces in isolation | multiply 3 cycles, plus shift 4, plus subtract 5, plus select 6; the real range chain 6.3 to 6.4; the compiler's form 7.4 to 7.6 |
+| Slow shifts on this processor family | a shift (also `shlx`, `bzhi`, rotates) takes 3 cycles instead of 1 when its value or count was last written by a 64-bit load of a small constant, an add or subtract of a constant, an increment, or `lea` with a constant; a 64-bit register copy passes the state on, a 32-bit operation or a select clears it. Put in front of the shift of a decode step it costs 2 cycles per bit (8.4 against 6.3). Selects on "above" or "below or equal" take 2 cycles from the flags. The decode loop has neither on the range, code or counter chains; its one case is a mask of the direct-bit division, built while the division runs (rewriting it: noise). Hand-written assembly must use 32-bit forms for counts and constants |
 | What bounds a tree step (probes) | +2 cycles on `range` gives 0.89; extra work off the chain 0.97 to 0.98; extra stores and loads nothing |
 | What a normalisation costs in a select-form step | about 20 cycles each: nearly every normalisation there is mispredicted |
 | Cost of one misprediction (an added unpredictable branch per match) | about 5 ns (27 cycles) late, 4 ns early. Modelled mispredictions are about 30% of a chunk |
@@ -499,5 +512,13 @@ produces it.
 | Factorial of six loop switches around the production loop, on sampled chunks | nearly additive (interactions at most 0.35%); each switch gains under 1.3% and some lose on `csv-388M` |
 | Regression of chunk time on per-chunk event counts | no result: every chunk closes on the 64 KiB limit, so the counts vary by 1 to 5% and the fit explains 7% |
 | Is the decode thread on a slow core? | no: all virtual CPUs tried run at performance-core speed (about 5.4 GHz) |
-| Hardware counters | not available: `perf_event_open` fails for every hardware event under WSL2 |
+| Hardware counters | not available under WSL2 on this processor: the hypervisor reports no counters to the guest on Intel processors with two kinds of cores, whatever the guest kernel, and has no setting for it (the lead: [not tried yet](#open-leads)) |
 | Timing instrument: several builds in one process, interleaved segment by segment on chunks restored from snapshots | spread 0.09% instead of 0.7%. Traps: the same code decoding the same data twice is 1.8% faster the second time, and variants that compile to identical code show a false gain |
+<a id="open-leads"></a>
+
+### Not tried yet
+
+| Idea | Why it is still open |
+|---|---|
+| The failed branch-free steps timed on processors with more ports for selects and shifts | they lost here to contention on two ports. Three or more ports per kind of operation: Intel from Lion Cove, AMD Zen 5, Apple cores, Arm Neoverse V2. AMD Zen 3 and 4 run shifts and selects on separate pairs of ports, so a select still has two |
+| Hardware counters (mispredictions per site, machine clears, the micro-operation cache) recorded from the Windows host, with its performance recorder from an elevated prompt and a Windows build of the benchmark | unavailable under WSL2 here ([measurements](#measurements)). The misprediction model used instead records every branch outcome, while this processor family keeps a history of taken branches only, so its per-site numbers may be off |
