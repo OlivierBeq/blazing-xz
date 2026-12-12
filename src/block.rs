@@ -69,6 +69,10 @@ const SHADOW_REVIEW: u64 = 16 << 20;
 const SHADOW_MAX_FALLBACK: u64 = 16;
 const SHADOW_MIN_USE: u64 = 64;
 
+/// Size of the window a decoder starts with, so that a small file does not pay for mapping
+/// a large one. Output beyond it moves to the real window.
+const FIRST_WINDOW: usize = 64 << 10;
+
 /// The packed shadow of the byte window.
 struct Shadowed {
     /// A ring of one nibble per window position, written up to the write position.
@@ -102,6 +106,8 @@ pub struct BlockDecoder {
     /// Next output count at which a shadow is considered (`u64::MAX`: no more).
     probe_at: u64,
     buf: WinBuf,
+    /// Length of the real window; `buf` is shorter until the output outgrows [`FIRST_WINDOW`].
+    full_len: usize,
     /// Write position in `buf`.
     pos: usize,
     /// Valid history bytes before `pos`.
@@ -127,7 +133,9 @@ impl BlockDecoder {
             shadow: None,
             memlimit,
             probe_at: first_probe(dict),
-            buf: WinBuf::new(dict + slack, WIN_MODE.load(Ordering::Relaxed)),
+            // `span` replaces it by the real window when it is full.
+            buf: WinBuf::new(FIRST_WINDOW.min(dict + slack), 0),
+            full_len: dict + slack,
             pos: 0,
             history: 0,
             dict_size: dict,
@@ -152,6 +160,13 @@ impl BlockDecoder {
 
     /// Where the next chunk of `len` bytes will be decoded.
     fn span(&mut self, len: usize) -> Span {
+        if self.pos + len > self.buf.len() && self.buf.len() < self.full_len {
+            // The first window is full: the history moves to the same positions of the real one.
+            let mut full = WinBuf::new(self.full_len, WIN_MODE.load(Ordering::Relaxed));
+            let from = self.pos - self.history;
+            full[from..self.pos].copy_from_slice(&self.buf[from..self.pos]);
+            self.buf = full;
+        }
         if self.pos + len > self.buf.len() {
             // The history goes back to the front, or nearly: a window that moves its pages
             // moves whole units of them, and leaves the rest of the distance.
