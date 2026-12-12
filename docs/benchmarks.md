@@ -10,6 +10,7 @@ reached this speed is described in [strategies.md](strategies.md).
 - [Method](#method)
   - [Measuring a change to about 1%](#measuring-a-change)
   - [Commands](#commands)
+  - [Other processors](#other-processors)
 - [One thread](#one-thread)
   - [Against xz-native](#one-thread-against-xz-native)
   - [All test files](#all-test-files)
@@ -118,6 +119,59 @@ The sequential decoder against `xz-native`, data in memory:
 ```bash
 cargo run --release --example bench -- FILE.xz
 ```
+
+<a id="other-processors"></a>
+
+### Other processors
+
+The test files above cannot be shared. To time a change on another machine, or on several
+kinds of processor at once, three tools work with generated files only:
+
+- `benchmarks/corpus.py` writes five `.xz` files from fixed seeds, with Python's `lzma`
+  module. Each one was shaped, by counting what the decoder does on it, to stand for one
+  kind of file above:
+
+  | File | Stands for | Content | Compressed | Decompressed |
+  |---|---|---|---:|---:|
+  | `csv-synth` | `csv-388M` | random numbers with seven decimals, 1 MiB dictionary: literals and short matches | 39 MB | 109 MB |
+  | `text-synth` | `tsv-57M` | table of text fields that repeat values from 1 to 64 MiB back, 8:1 | 25 MB | 210 MB |
+  | `vec-synth` | `tsv-210M`, `tsv-435M` | table of numeric vectors, 3:1: short matches from far back and digits only, so the decoder keeps its 4-bit shadow | 28 MB | 83 MB |
+  | `hr-synth` | `tsv-100M`, `tsv-121M` | table that repeats itself, 44:1: half of the matches have the longest length, 273; chunks of 2 MiB | 24 MB | 1,048 MB |
+  | `sdf-synth` | `sdf-457M`, `sdf-520M` | text records in the layout of SD files, 7:1 | 19 MB | 134 MB |
+
+  The files copy nothing: only their statistics follow the real files (ratio, share of
+  literals, match lengths, share of matches from 1 MiB or more back). Writing them takes
+  about six minutes on the machine of this page, and about 700 MB of memory, which the
+  encoder needs for a 64 MiB dictionary. The content is the same on every machine (the
+  script checks a digest of it); the compressed bytes can differ with the version of the
+  `lzma` module's library, so compare builds on one machine, not times between machines.
+- `benchmarks/portable.py BASE HEAD ...` builds the `track` example of each version (a git
+  ref or a source folder, with Cargo features after a colon if wanted), writes the corpus if
+  it is missing, runs the interleaved comparison with a second copy of the baseline, and
+  prints a Markdown table: processor, system, Rust version, the seconds of each build on
+  each file, and the speeds relative to the baseline. It needs Rust and Python only, and
+  runs on Linux, macOS and Windows.
+- `.github/workflows/bench.yml` runs that script on GitHub's hosted runners (x86-64 and
+  AArch64 Linux, Apple silicon and Intel macOS, Windows) and puts each table in the run's
+  summary. Start it by hand, or push a branch named `bench/...`. By default it times the
+  commit against itself built with each optional form of the decode loop (the features
+  `split-range` and `arith-update`, and both); a base ref can be given as the baseline.
+
+```bash
+python benchmarks/portable.py main my-branch            # two git refs
+python benchmarks/portable.py --passes 5 ../before .    # two source folders
+python benchmarks/portable.py . .:split-range           # one source, without and with a feature
+```
+
+The hosted runners are shared virtual machines: read their tables with the column of the
+baseline's copy in mind, and trust only a difference that is clearly larger than it and
+shows on several kinds of processor.
+
+What the synthetic files do not reproduce: `hr-synth` is made of random letters and digits,
+where the real high-ratio tables hold a few byte values, so its literals cost more and the
+decoder never tries the shadow on it; its far matches reach 16 MiB back, not 64. No file
+stands for `tsv-716M`, whose matches are long but near. A gain or a loss on the real files
+is still the reference where they are at hand.
 
 <a id="one-thread"></a>
 

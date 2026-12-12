@@ -26,9 +26,11 @@ How the repository is organised, and how to build, test, benchmark and release i
 | `tests/xz-files/` | the sample files of the XZ Utils test suite (0BSD, see `ORIGIN` and `README` there) |
 | `examples/` | benchmark programs (see [Benchmarks](#benchmarks)) |
 | `benchmarks/compare.py` | interleaved comparison of saved builds |
+| `benchmarks/corpus.py` | writes the synthetic test files (see [Other processors](benchmarks.md#other-processors)) |
+| `benchmarks/portable.py` | builds several versions or feature sets, times them on the synthetic files and prints one table, on any machine |
 | `docs/` | this documentation, the [optimisation strategies](strategies.md) and the [performance measurements](benchmarks.md) |
 | `.cargo/config.toml` | release build aliases, one output folder per target |
-| `.github/workflows/` | `ci.yml` (lint and tests on every push), `macos.yml` (the same tests on macOS) and `release.yml` (wheels and publication) |
+| `.github/workflows/` | `ci.yml` (lint and tests on every push), `macos.yml` (the same tests on macOS), `release.yml` (wheels and publication) and `bench.yml` (timings on several kinds of processor, run by hand) |
 
 Modules of the library:
 

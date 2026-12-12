@@ -34,6 +34,7 @@ worked and what did not. The test files are described in
   - [Outside the project's scope](#failed-out-of-scope)
 - [What limits speed now](#limits)
   - [Measurements behind the decisions](#measurements)
+  - [Built, not timed: other processors](#built-not-timed)
   - [Not tried yet](#open-leads)
 
 <a id="reading"></a>
@@ -514,6 +515,22 @@ produces it.
 | Is the decode thread on a slow core? | no: all virtual CPUs tried run at performance-core speed (about 5.4 GHz) |
 | Hardware counters | not available under WSL2 on this processor: the hypervisor reports no counters to the guest on Intel processors with two kinds of cores, whatever the guest kernel, and has no setting for it (the lead: [not tried yet](#open-leads)) |
 | Timing instrument: several builds in one process, interleaved segment by segment on chunks restored from snapshots | spread 0.09% instead of 0.7%. Traps: the same code decoding the same data twice is 1.8% faster the second time, and variants that compile to identical code show a false gain |
+<a id="built-not-timed"></a>
+
+### Built, not timed: other processors
+
+These are in the code and pass the test suite under emulation, but there was no machine of the
+kind they target to time them on. The CI benchmark workflow (`.github/workflows/bench.yml`) and
+`benchmarks/portable.py` can time them on hosted runners (see
+[benchmarks.md](benchmarks.md#other-processors)).
+
+| Strategy | What is known |
+|---|---|
+| On AArch64, `range >> 11` carried next to the range (feature `split-range`): a step starts with its multiply, the 1-arm is one multiply-subtract (`msub`: `range - (range >> 11) * p`) and the next step's shifts run beside the compare. 5 cycles instead of 6 on Apple cores, 4 instead of 5 where a multiply takes 2 | the two forms agree on 4.5 million random steps. No use on x86-64, which has no integer multiply-subtract |
+| Counter update computed instead of read from the 8 KB table (feature `arith-update`), for processors with a 32 KiB first-level cache or more ports for shifts and selects | the table won on this processor because of ports 0 and 6; the tables and the model together are about 36 KiB |
+| Prefetch of match sources on AArch64 (`prfm pldl1keep` through `asm!`) and on 32-bit x86 with SSE, where the portable code compiles the prefetch to nothing | the prefetch gains 1.00 / 1.04 / 1.07 on x86-64 ([matches](#worked-matches)) |
+| The shadow's pack and expansion written with NEON on AArch64, as with vector instructions on x86-64 | same bytes as the portable form; on x86-64 the vector forms decide whether the shadow pays ([measurements](#measurements)) |
+
 <a id="open-leads"></a>
 
 ### Not tried yet

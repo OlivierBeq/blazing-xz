@@ -101,6 +101,8 @@ ignore = [
     "T201",  # a command-line script prints its results
     "S603",  # runs the benchmark builds it is given
     "D103",  # script-local helpers
+    "S311",  # the corpus is generated from fixed seeds, on purpose
+    "S607",  # git, cargo and rustc are found on the PATH
 ]
 "tests/*" = [
     "S101",  # assert usage is expected in tests

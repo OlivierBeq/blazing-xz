@@ -1,0 +1,61 @@
+name: Benchmark
+
+# Times builds on GitHub's runners, one job per kind of processor, with a table per job in
+# the run summary. Run it by hand or push to a branch named bench/...
+# The baseline is the commit itself, or the base if given; each Cargo feature is a build.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Baseline to compare with (branch, tag or commit; empty for none)
+        default: ""
+      features:
+        description: Feature sets to time, separated by spaces (empty for none)
+        default: split-range arith-update split-range,arith-update
+  push:
+    branches: ["bench/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      # One slow or broken runner must not hide the results of the others.
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest # x86-64, usually AMD EPYC
+          - ubuntu-24.04-arm # AArch64, Arm Neoverse
+          - macos-latest # Apple silicon
+          - macos-15-intel # x86-64, Intel
+          - windows-latest # x86-64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # All branches and tags, so that the base can be found.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      # The base if any, this commit, then this commit with each feature; more passes for noise.
+      - name: Build, write the corpus, time
+        shell: bash
+        env:
+          BASE: ${{ inputs.base }}
+          FEATURES: ${{ github.event_name == 'push' && 'split-range arith-update split-range,arith-update' || inputs.features }}
+        run: |
+          builds=()
+          if [ -n "$BASE" ]; then builds+=("$BASE"); fi
+          builds+=(.)
+          for features in $FEATURES; do builds+=(".:$features"); done
+          python benchmarks/portable.py --passes 5 "${builds[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
