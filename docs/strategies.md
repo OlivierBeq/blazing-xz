@@ -162,7 +162,9 @@ below handles.
 |---|---|
 | `.lzma` and `.lz` on the same hot loop, through a type parameter that compiles their extra checks only into the LZMA1 copy | the `.xz` loops keep the same instructions; legacy files 1.12 / 1.02 / 1.22 against `xz-native` |
 | CRC64, CRC32 and SHA-256 from `xz-native`'s implementation, which uses the CPU's special instructions (including the SHA extensions). In the parallel decoder SHA-256 is computed by the in-order consumer, since it cannot be combined from pieces | a portable table CRC on the decode thread would cost 6 to 11% on `tsv-57M` |
-| Delta and BCJ filters as a chain after LZMA2, in 64 KiB pieces | 2 to 15 GiB/s per filter |
+| Delta and BCJ filters as a chain after LZMA2, in 64 KiB pieces | 4 to 16 GiB/s per filter |
+| x86, ARM-Thumb and RISC-V filters in two stages, as a JSON parser finds its structural characters (simdjson): vector compares (SSE2, NEON) mark, 64 bytes at a time, the bytes an instruction of interest can start with; their positions go to a list with no branch on the data (four written per block, the list advanced by the bit count), and the conversions visit the list. An x86 opcode byte more than five bytes after the one before is converted or kept by a select. A second copy for processors with POPCNT and BMI1, chosen once per chain | filter speed on real code 4.0 to 7.4 GiB/s (x86), 2.7 to 8.1 (Thumb), 2.6 to 6.1 (RISC-V). A whole decode of programs with the x86 filter: 1.03 to 1.05 (the filter was 4.4% of it). Same bytes as the byte loops (unit tests against them, `xz-native` and liblzma). The NEON forms pass the tests under emulation and are not timed |
+| Delta filter for distances below 16 as a running sum inside 16-byte vectors: shift-and-add steps of `dist`, `2 dist`, `4 dist` bytes by byte shuffles, plus the last `dist` output bytes of the block before repeated over the vector (SSSE3 found at run time, NEON) | 4.0 / 5.9 / 6.1 / 10.0 / 3.6 GiB/s become 10.6 / 11.2 / 11.3 / 11.8 / 11.6 for distances 1 / 2 / 3 / 4 / 8. A whole decode gains 0 to 1.4%: inside the noise, the filter being under 3% of it; kept for files that decode fast |
 
 <a id="worked-build"></a>
 
@@ -366,6 +368,8 @@ of the time.
 | Removing the remaining bounds checks; `#[cold]` error paths | noise |
 | Pre-faulting or reusing the window | at most 0.5%; not built |
 | A separate simple LZMA1 decoder, or delegating legacy formats to `xz-native` | not built: either would be at or below `xz-native`'s speed |
+| x86 filter with a loop over the set bits of each 32-byte block | filter 1.21 on real code where the list form gives 1.85: the loop ends unpredictably, with 0 to 4 opcode bytes per block |
+| Four-byte-word filters (ARM, ARM64, PowerPC, SPARC) written with vector instructions | not built: the compiler already makes SSE2 code of them (4 words per step), 4.6 to 10 GiB/s |
 | Start-up of a decode of a file of megabytes | nothing to gain: 0.1 ms whatever the dictionary; a 6 MiB file takes 45 ms, proportional to its size |
 | Near copies written to avoid a load over a fresh, narrower store | not built: copies from 8 to 63 bytes back are 0 to 2.6% of copied bytes |
 
