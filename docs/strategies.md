@@ -94,7 +94,7 @@ another gain on this list possible, and their row says which.
 | First two bits of a plain literal decoded with a branch | under 1% alone |
 | Last byte and match byte read with one load at the match source | under 1% alone |
 | A copy of the decode loop specialised for the common settings `lc=3, lp=0, pb=2` | under 1% alone |
-| Matched literal with its per-bit constants read from a table indexed by the match byte (256 rows of 24 `u16`: the offset of the next counters for a decoded 0 and for a decoded 1, and the "this match bit is 0" mask) instead of derived by shifts. It came from an observation: the compiled matched-literal step spent about 12 operations per bit on ports 0 and 6 | full `tsv-3.4G` 1.007 (ranges apart), the other files within noise |
+| Matched literal with its per-bit constants (the offset of the next counters for a decoded 0 and for a decoded 1, and the "this match bit is 0" mask) read from a table of 256 rows of 24 `u16` indexed by the match byte, instead of derived by shifts, which cost about 12 operations per bit on ports 0 and 6 | full `tsv-3.4G` 1.007 (ranges apart), the other files within noise |
 
 <a id="worked-direct-bits"></a>
 
@@ -110,7 +110,7 @@ below handles.
 |---|---|
 | All direct bits at once with one 64-bit division | 1.02 / 1.02 / 1.05 |
 | Bit loop for 4 or fewer direct bits, division above. `csv-388M` decodes 8.75 direct bits on average, so a limit of 8 made that branch a coin flip | `csv-388M` 1.016; TSV files unchanged |
-| The division started at once on the raw coder state (`code` and `range` as they are): a 64-by-32-bit `div r32` in `asm!` on x86-64, set up from the leading zeros and `n` only, the truncation terms selected afterwards from fixed quotient bits, the estimate accepted when the rest is in range, else one more is tried, else the bit loop. The normalisation before the first align bit is folded in. Portable Rust (64-bit `/`, mask arithmetic) on other targets | 28 cycles per call instead of 45. 1.06 / 1.02 / 1.03, `tsv-3.4G` 1.016. The portable form alone, on x86-64: 1.03 / 1.00 / 1.01. A unit test compares both forms over n = 1 to 26 and 400,000 states |
+| The division started at once on the raw coder state: a 64-by-32-bit `div r32` in `asm!` on x86-64, set up from the leading zeros and `n` only; the truncation terms are selected afterwards from fixed quotient bits, and an estimate whose rest is out of range is followed by one more try, then the bit loop. The normalisation before the first align bit is folded in. Portable Rust on other targets | 28 cycles per call instead of 45. 1.06 / 1.02 / 1.03, `tsv-3.4G` 1.016. The portable form alone, on x86-64: 1.03 / 1.00 / 1.01. A unit test compares both forms over n = 1 to 26 and 400,000 states |
 
 <a id="worked-matches"></a>
 
@@ -120,8 +120,8 @@ below handles.
 |---|---|
 | Match source prefetched as soon as the distance is known except for its low 4 bits | 1.00 / 1.04 / 1.07. Without it: 0.86 on the TSV files |
 | Matches from 1 MiB or more back copied late (deferred): when the bytes are needed, or after the next match is decoded | 1.04 / 1.08 on the TSV files |
-| Window slid by moving memory pages instead of copying 64 MiB: the window is mapped aligned to 2 MiB and the slide rotates its 2 MiB units with `mremap(MREMAP_FIXED, MREMAP_DONTUNMAP)`, so the bytes stay in the caches. Linux on x86-64 and AArch64 (kernel 5.7 or later); elsewhere, for windows under 16 MiB, or when the kernel refuses, a `Vec` and the copy | a slide takes 0.06 ms instead of 7.5 ms (copy plus cold caches). 1.02 / 1.01 on `tsv-57M` / `tsv-210M`, `tsv-3.4G` 1.016; `csv-388M` unchanged (its window is too small to use it). Twice the address space, same resident memory |
-| Two-tier window: a 4-bit shadow of the output (15 common byte values plus an escape code) for sources 1 MiB or more back. Far copies and the two bytes after them read the shadow, which stays in cache more often; a source containing an escape code falls back to the byte window (0.3% of far reads), so no escape list is needed. Created for dictionaries of 32 MiB or more when at most 1 byte in 64 is outside the code (1 in 2,048 without AVX2), reviewed every 16 MiB of output and dropped if more than 1 far match in 16 falls back | `tsv-3.4G` 1.02, `tsv-210M` 1.09 against bytes only; never used on `csv-388M` or `tsv-57M`. Pack with AVX2, expansion with SSSE3, each with a portable form |
+| Window slid by moving memory pages instead of copying 64 MiB: the window is mapped aligned to 2 MiB and its 2 MiB units are rotated with `mremap(MREMAP_FIXED, MREMAP_DONTUNMAP)`, so the bytes stay in the caches. Linux on x86-64 and AArch64 (kernel 5.7 or later); elsewhere, under 16 MiB or when the kernel refuses, a `Vec` and the copy | a slide takes 0.06 ms instead of 7.5 ms (copy plus cold caches). 1.02 / 1.01 on `tsv-57M` / `tsv-210M`, `tsv-3.4G` 1.016; `csv-388M` unchanged (its window is too small to use it). Twice the address space, same resident memory |
+| Two-tier window: a 4-bit shadow of the output (15 common byte values plus an escape code) serves far copies (1 MiB or more back) and the two bytes after them, and stays in cache more often; a source with an escape code reads the byte window instead (0.3% of far reads), so no escape list is needed. Created for dictionaries of 32 MiB or more when at most 1 byte in 64 is outside the code (1 in 2,048 without a vector pack and expansion), reviewed every 16 MiB of output, dropped if more than 1 far match in 16 falls back | `tsv-3.4G` 1.02, `tsv-210M` 1.09 against bytes only; never used on `csv-388M` or `tsv-57M`. Pack with AVX2 and expansion with SSSE3 on x86-64, NEON on AArch64 ([not timed](#built-not-timed)), a portable form elsewhere |
 | Shadow kept as a ring that never slides | equal speed; removes the shadow's own slide |
 | Window lines more than 1 MiB back evicted from the caches after each chunk with `clflushopt` (possible only because the shadow is serving every far read) | slice -0.8 to -1.4% |
 | The shadow asks for huge pages, as the window does | nothing on this machine, which gives huge pages to every mapping. With the request refused, as on systems that give them on request only: `tsv-210M` about 5% slower, `tsv-435M` 2.5 to 4%. The byte window without huge pages: `tsv-57M` 0.92 |
@@ -496,8 +496,15 @@ produces it.
   them needs two bytes from the far source. With every window access free, `tsv-57M` would
   run at 1.35 and `tsv-210M` at 1.50.
 - **No way around the wait.** The two bytes cannot be guessed well enough (30 to 44%), the
-  next far address cannot be predicted (0 to 11%), and the processor runs only about one
+  next far address cannot be predicted (0 to 12%), and the processor runs only about one
   symbol ahead of a pending load.
+- **Keeping the output.** A caller that copies the output out of the window writes each byte
+  twice, the second time to memory outside the caches. The decode into the caller's buffer
+  removes that for files held in memory (see [input and output](#worked-input-output)); on
+  high-ratio tables what remains is the system clearing the new memory.
+- **Stuck counters.** A third of modelled bits are decoded at a counter stuck at 31 or 2017.
+  A step without the multiply for them gains on tables of digits but loses on text (see
+  [literals](#failed-literals)).
 - **Several cores.** A chunk inherits 2,000 to 10,500 bits of model from the chunks before it,
   so several cores help only at stream, block or dictionary-reset boundaries.
 - **Everything else.** Work outside the bit decoder is 1.2% / 4.2% / 1.6% of the decode
@@ -575,3 +582,4 @@ kind they target to time them on. The CI benchmark workflow (`.github/workflows/
 | The failed branch-free steps timed on processors with more ports for selects and shifts | they lost here to contention on two ports. Three or more ports per kind of operation: Intel from Lion Cove, AMD Zen 5, Apple cores, Arm Neoverse V2. AMD Zen 3 and 4 run shifts and selects on separate pairs of ports, so a select still has two |
 | Hardware counters (mispredictions per site, machine clears, the micro-operation cache) recorded from the Windows host, with its performance recorder from an elevated prompt and a Windows build of the benchmark | unavailable under WSL2 here ([measurements](#measurements)). The misprediction model used instead records every branch outcome, while this processor family keeps a history of taken branches only, so its per-site numbers may be off |
 | The output buffer's pages cleared on another thread before the decoder writes them | on a high-ratio table, 0.24 s of 1.89 s is the system clearing pages for a caller that keeps the output |
+| Constants that depend on cache sizes (the window and shadow thresholds, tuned on this processor's caches) timed on other processors | a core's share of the caches differs elsewhere, so the best thresholds may too |
