@@ -6,7 +6,7 @@ members = ["bindings"]
 [workspace.package]
 # Copied from `__version__` in python/blazing_xz/__init__.py by scripts/sync_version.py:
 # change it there, not here.
-version = "0.1.0"
+version = "0.2.0"
 
 [package]
 name = "blazing-xz"

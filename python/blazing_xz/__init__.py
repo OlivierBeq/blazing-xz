@@ -27,7 +27,7 @@ from ._file import BlazingXZFile, open  # noqa: A004 - mirrors lzma.open / gzip.
 
 # The one place the version is written: scripts/sync_version.py copies it into Cargo.toml,
 # which gives it to the Rust crates and, through maturin, to the Python package.
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "BlazingXZError",
