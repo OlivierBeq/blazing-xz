@@ -86,6 +86,13 @@ fn outcomes(file: &[u8], s: Settings) -> Vec<(&'static str, Outcome)> {
     let r = decompress(file, &mut out, opts).map(drop).map_err(class);
     all.push(("decompress", (out, r)));
 
+    // The whole output at once: nothing is delivered when the decode fails.
+    let whole = |r: blazing_xz::Result<Vec<u8>>| match r {
+        Ok(out) => (out, Ok(())),
+        Err(e) => (Vec::new(), Err(class(e))),
+    };
+    all.push(("decompress_to_vec", whole(blazing_xz::decompress_to_vec(file, opts))));
+
     if blazing_xz::lzma1::detect(file).is_none() {
         // As `decode_byte_by_byte`: the input arrives one byte at a time.
         let mut out = Vec::new();

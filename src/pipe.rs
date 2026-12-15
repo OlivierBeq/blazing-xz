@@ -180,6 +180,8 @@ pub fn decompress_src<S: Src>(
 ) -> Result<u64> {
     let mut total = 0u64;
     let mut streams = 0usize;
+    // The previous block's decoder, reused when the dictionary size matches.
+    let mut spare: Option<BlockDecoder> = None;
     loop {
         if streams > 0 {
             // Stream padding: zero bytes, a multiple of four.
@@ -226,7 +228,17 @@ pub fn decompress_src<S: Src>(
             src.consume(header_len);
             let mut chain = FilterChain::new(&header.pre_filters)?;
             let filtered = !chain.is_empty();
-            let mut dec = BlockDecoder::new(header.dict_size, memlimit)?;
+            let mut dec = match spare.take() {
+                Some(mut d) if d.has_dict_size(header.dict_size) => {
+                    d.restart();
+                    d
+                }
+                other => {
+                    // Free the old window before mapping the new one.
+                    drop(other);
+                    BlockDecoder::new(header.dict_size, memlimit)?
+                }
+            };
             let mut ck = Checker::new(check);
             let (mut payload_len, mut uncompressed) = (0u64, 0u64);
             loop {
@@ -240,15 +252,17 @@ pub fn decompress_src<S: Src>(
                 if b.len() < hl + packed {
                     return Err(Error::Truncated);
                 }
-                let bytes = dec.decode_in_plain(&hdr, &b[hl..])?;
                 if filtered {
+                    let bytes = dec.decode_in_plain(&hdr, &b[hl..])?;
                     // The check is of the block's final output, after the filters.
                     chain.push(bytes, &mut |b| {
                         ck.update(b);
                         consumer(b)
                     })?;
                 } else {
-                    ck.update(bytes);
+                    // Check in pieces while still in cache; the consumer gets only whole chunks.
+                    let (bytes, checked) = dec.decode_in_pieces(&hdr, &b[hl..], &mut |piece| ck.update(piece))?;
+                    ck.update(&bytes[checked..]);
                     consumer(bytes)?;
                 }
                 src.consume(hl + packed);
@@ -279,6 +293,7 @@ pub fn decompress_src<S: Src>(
             }
             src.consume(tail);
             records.push((header.len as u64 + payload_len + check.size() as u64, uncompressed));
+            spare = Some(dec);
         }
 
         // Index: each record is at most 18 bytes; the count at most 9.

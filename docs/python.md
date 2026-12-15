@@ -35,6 +35,10 @@ with open("table.tsv.xz", "rb") as f:
 Every `.xz` stream and every `.lz` member of the input is decoded, and every integrity check
 (CRC32, CRC64, SHA-256) is verified.
 
+An `.xz` file states the size of its output, so the `bytes` object is allocated once, at that
+size, and on one thread the data are decoded straight into it: no chunk is decoded elsewhere
+and copied.
+
 <a id="decompress-file"></a>
 
 ## Decompress a file to a file: `decompress_file`

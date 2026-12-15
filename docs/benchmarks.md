@@ -10,9 +10,11 @@ reached this speed is described in [strategies.md](strategies.md).
 - [Method](#method)
   - [Measuring a change to about 1%](#measuring-a-change)
   - [Commands](#commands)
+  - [Other processors](#other-processors)
 - [One thread](#one-thread)
   - [Against xz-native](#one-thread-against-xz-native)
   - [All test files](#all-test-files)
+- [Keeping the output](#keeping-the-output)
 - [Python](#python)
 - [Several threads](#several-threads)
   - [Files with many blocks](#files-with-many-blocks)
@@ -30,6 +32,7 @@ reached this speed is described in [strategies.md](strategies.md).
 |---|---|
 | One thread, against `xz-native` | 1.15× to 1.55× faster |
 | Python, against the `lzma` module | about 1.7× faster |
+| Whole output kept in memory: decoded straight into the buffer, against copied into it chunk by chunk | 1.01× to 1.11× faster |
 | Files with many blocks (`xz -T0`), 4 and 8 threads | as fast as `xz-native` with the same threads, or up to 8% faster |
 | One block with 285 dictionary resets, 4 / 8 / 16 threads | 3.9× / 7.1× / 10.5× the speed of one thread |
 | `.lzma` and `.lz` files, against `xz-native` | 1.02× to 1.22× faster |
@@ -48,6 +51,7 @@ decoder's state or dictionary.
 | Label | Kind | Compressed | Decompressed |
 |---|---|---:|---:|
 | `csv-388M` | CSV of random floating-point numbers; 1 MiB dictionary, almost no match farther back than 1 MiB | 388 MB | — |
+| `csv-synth` | generated CSV of random numbers with seven decimals, 2,000 per line, compressed as `xz --lzma2=preset=6,dict=1MiB` does (`benchmarks/corpus.py` writes it); stands in for `csv-388M` | 39 MB | 109 MB |
 | `tsv-2M` | tab-separated text table | 2 MB | 6 MB |
 | `tsv-57M` | tab-separated text table | 57 MB | 513 MB |
 | `tsv-100M` | tab-separated text table | 100 MB | 5,595 MB |
@@ -86,10 +90,39 @@ The output is counted and discarded unless stated, and every integrity check is 
    name. `track` decodes the first part of a file several times in one process and prints the
    best time.
 2. Run `benchmarks/compare.py` on the folder of binaries. It runs every build on every file,
-   6 decodes per process, and repeats the whole set several times in turn, keeping the best.
-3. Add an identical copy of the baseline binary. The spread between the two copies shows the
-   noise of that run: about 1% on a quiet machine, up to 4% with other jobs running. A
-   difference smaller than that spread is no difference.
+   6 decodes per process, and repeats the whole set several times in turn, each time
+   starting with another build, keeping the best.
+3. Add an identical copy of the baseline binary. `compare.py` finds the builds that have the
+   same bytes and prints how far apart their best times are: the noise of that run, about 1%
+   on a quiet machine, up to 4% with other jobs running. A relative speed inside that noise,
+   or within 1%, is marked `~`: it is no difference.
+4. Read the lines under the table before trusting it:
+   - how far the median and the mean decode were above the best one. Disturbances only add
+     time, so the times of one build pile up just above a floor and trail off far above it;
+     the best time is that floor, and a large gap means a busy machine (add passes);
+   - the clock frequency after the decodes, measured with a loop of one cycle per turn: a
+     laptop that heats up runs later builds slower;
+   - the instructions per output byte, where the system counts them (Linux with hardware
+     counters; most virtual machines have none). The count is the same in every run. Two
+     builds that differ in time but not in instructions differ by where their code was
+     placed, not by what it does.
+
+`track FILE.xz MIB ROUNDS --stats` prints these figures for one build: every decode's time,
+the share of the time spent on a processor, the forced switches and page faults of the best
+decode, the frequency, and the instruction and cycle counts if there are any.
+
+A change that can be switched while the program runs (an environment variable read outside
+the decode loop) is best compared inside one binary: two builds of the same decode loop can
+differ by up to 2% only because the loop landed at another address.
+
+`track` drops the output, as a caller that streams it elsewhere does. What a caller pays who
+keeps the whole output in memory is timed by `track FILE.xz MIB ROUNDS --out=MODE`, which
+decodes the whole file (or, of a file whose output is above `MIB`, the leading chunks that
+fit) into memory allocated anew in every round: `keep` (the streaming
+decoder writing into a buffer of the final size), `grow` (into a vector that grows) or
+`direct` (`decompress_to_vec`); `--threads=N` selects the parallel decoders. The modes are in
+one binary, so they are compared by running that binary in turns (see
+[Keeping the output](#keeping-the-output)).
 
 <a id="commands"></a>
 
@@ -117,6 +150,59 @@ The sequential decoder against `xz-native`, data in memory:
 ```bash
 cargo run --release --example bench -- FILE.xz
 ```
+
+<a id="other-processors"></a>
+
+### Other processors
+
+The test files above cannot be shared. To time a change on another machine, or on several
+kinds of processor at once, three tools work with generated files only:
+
+- `benchmarks/corpus.py` writes five `.xz` files from fixed seeds, with Python's `lzma`
+  module. Each one was shaped, by counting what the decoder does on it, to stand for one
+  kind of file above:
+
+  | File | Stands for | Content | Compressed | Decompressed |
+  |---|---|---|---:|---:|
+  | `csv-synth` | `csv-388M` | random numbers with seven decimals, 1 MiB dictionary: literals and short matches | 39 MB | 109 MB |
+  | `text-synth` | `tsv-57M` | table of text fields that repeat values from 1 to 64 MiB back, 8:1 | 25 MB | 210 MB |
+  | `vec-synth` | `tsv-210M`, `tsv-435M` | table of numeric vectors, 3:1: short matches from far back and digits only, so the decoder keeps its 4-bit shadow | 28 MB | 83 MB |
+  | `hr-synth` | `tsv-100M`, `tsv-121M` | table that repeats itself, 44:1: half of the matches have the longest length, 273; chunks of 2 MiB | 24 MB | 1,048 MB |
+  | `sdf-synth` | `sdf-457M`, `sdf-520M` | text records in the layout of SD files, 7:1 | 19 MB | 134 MB |
+
+  The files copy nothing: only their statistics follow the real files (ratio, share of
+  literals, match lengths, share of matches from 1 MiB or more back). Writing them takes
+  about six minutes on the machine of this page, and about 700 MB of memory, which the
+  encoder needs for a 64 MiB dictionary. The content is the same on every machine (the
+  script checks a digest of it); the compressed bytes can differ with the version of the
+  `lzma` module's library, so compare builds on one machine, not times between machines.
+- `benchmarks/portable.py BASE HEAD ...` builds the `track` example of each version (a git
+  ref or a source folder, with Cargo features after a colon if wanted), writes the corpus if
+  it is missing, runs the interleaved comparison with a second copy of the baseline, and
+  prints a Markdown table: processor, system, Rust version, the seconds of each build on
+  each file, and the speeds relative to the baseline. It needs Rust and Python only, and
+  runs on Linux, macOS and Windows.
+- `.github/workflows/bench.yml` runs that script on GitHub's hosted runners (x86-64 and
+  AArch64 Linux, Apple silicon and Intel macOS, Windows) and puts each table in the run's
+  summary. Start it by hand, or push a branch named `bench/...`. By default it times the
+  commit against itself built with each optional form of the decode loop (the features
+  `split-range` and `arith-update`, and both); a base ref can be given as the baseline.
+
+```bash
+python benchmarks/portable.py main my-branch            # two git refs
+python benchmarks/portable.py --passes 5 ../before .    # two source folders
+python benchmarks/portable.py . .:split-range           # one source, without and with a feature
+```
+
+The hosted runners are shared virtual machines: read their tables with the column of the
+baseline's copy in mind, and trust only a difference that is clearly larger than it and
+shows on several kinds of processor.
+
+What the synthetic files do not reproduce: `hr-synth` is made of random letters and digits,
+where the real high-ratio tables hold a few byte values, so its literals cost more and the
+decoder never tries the shadow on it; its far matches reach 16 MiB back, not 64. No file
+stands for `tsv-716M`, whose matches are long but near. A gain or a loss on the real files
+is still the reference where they are at hand.
 
 <a id="one-thread"></a>
 
@@ -169,6 +255,50 @@ by several percent either way; the totals are what count. Seconds.
 
 On a slow filesystem, the read-ahead thread decodes the 14 files 1.65× faster than
 `xz-native`. On a local disk, the read-ahead thread brings no measurable gain.
+
+<a id="keeping-the-output"></a>
+
+## Keeping the output
+
+The figures above are for output that is passed on. A caller that keeps the whole output in
+one buffer (a `Vec`, a Python `bytes` object) also pays for that buffer: the system clears
+its memory as it is first written, and until `decompress_to_vec` every chunk was decoded in
+the decoder's window and then copied into it. `decompress_to_vec` and the Python `decompress`
+decode an `.xz` file straight into the buffer (see
+[strategies.md](strategies.md#worked-input-output)), which removes the copy.
+
+One thread, one binary run in turns, seconds: the synthetic files (see
+[Other processors](#other-processors); best of 12 decodes) and six real files (best of 6
+decodes, or of 9 for the two high-ratio tables, of which only the first 3 GiB of output fit
+in memory). "Copied" is `decompress_slice` into a buffer of the final size (the better of two
+runs of it, which differ by up to 1.2%), "direct" is `decompress_to_vec`, "discarded" is the
+standard timing.
+
+| File | Copied | Direct | Discarded | Direct against copied |
+|---|---:|---:|---:|---:|
+| `csv-synth` | 0.825 | 0.818 | 0.803 | 1.01× |
+| `text-synth` | 0.517 | 0.493 | 0.488 | 1.05× |
+| `vec-synth` | 0.541 | 0.521 | 0.529 | 1.04× |
+| `hr-synth` | 0.656 | 0.593 | 0.534 | 1.11× |
+| `sdf-synth` | 0.480 | 0.463 | 0.463 | 1.04× |
+| `tsv-57M` | 1.300 | 1.252 | | 1.04× |
+| `tsv-210M` | 4.451 | 4.391 | | 1.01× |
+| `tsv-435M` | 8.724 | 8.337 | | 1.05× |
+| `sdf-457M` | 13.20 | 12.69 | | 1.04× |
+| `tsv-100M`, first 3 GiB | 2.040 | 1.885 | 1.641 | 1.08× |
+| `tsv-121M`, first 3 GiB | 2.070 | 1.896 | 1.646 | 1.09× |
+
+Decoded straight into the buffer, most files cost what they cost when the output is dropped.
+The exception is the tables that compress 40:1 or more: their output is produced at almost
+2 GB/s, and the time the system takes to clear the new memory of the buffer then shows (11
+to 15% of the decode).
+
+A caller that allows several threads gets the same decode when the file has a single part
+(one block without dictionary resets, which is what `xz` writes by default): against the
+parallel decoder with its one task, 1.02 to 1.09 times as fast on the same files. Files with
+several parts go to the parallel decoder, whose calling thread copies the parts into the
+buffer while the others decode. Decoding each part straight into the buffer was tried and is
+not kept: see [strategies.md](strategies.md#failed-input-output).
 
 <a id="python"></a>
 
@@ -269,3 +399,6 @@ the 64-bit build: it has no vector routines, no page-moving window and half as m
   cannot run ahead of the wait.
 - **Files without far matches gain least.** `csv-388M` has almost no match farther back than
   1 MiB, so it does not benefit from the memory work, and its speed-up is the smallest.
+- **High-ratio files are bound by the range decoder too.** At 50:1 to 65:1 a symbol produces
+  about 85 bytes, yet about 80% of the time is still range decoding; the integrity check is
+  about 5% and copying a few percent.

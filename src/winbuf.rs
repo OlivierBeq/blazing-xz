@@ -77,6 +77,15 @@ impl DerefMut for WinBuf {
     }
 }
 
+/// Asks for huge pages behind the whole 2 MiB units of `len` bytes at `addr`, before they are
+/// written. Only has an effect on Linux with `transparent_hugepage` set to `madvise`.
+pub fn prefer_huge_pages(addr: *const u8, len: usize) {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    map::advise_huge(addr, len);
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let _ = (addr, len);
+}
+
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod map {
     use std::ffi::{c_int, c_void};
@@ -103,6 +112,16 @@ mod map {
     /// The unit pages are moved in: the huge-page size on both architectures (with 4 KiB
     /// base pages), so a unit backed by one huge page moves as one page-table entry.
     const UNIT: usize = 2 << 20;
+
+    /// See [`super::prefer_huge_pages`].
+    pub fn advise_huge(addr: *const u8, len: usize) {
+        let from = (addr as usize).next_multiple_of(UNIT);
+        let to = (addr as usize).saturating_add(len) & !(UNIT - 1);
+        if from < to {
+            // SAFETY: the advice changes no byte and maps nothing; a bad range is just refused.
+            unsafe { madvise(from as *mut c_void, to - from, MADV_HUGEPAGE) };
+        }
+    }
 
     /// `cap` bytes of window at `base`, followed by `cap` bytes of address space that hold
     /// pages only during a slide.
@@ -242,6 +261,20 @@ mod map {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The request for huge pages must leave the bytes alone, whatever the range.
+    #[test]
+    fn huge_page_request_keeps_the_bytes() {
+        for (len, skip) in [(0usize, 0usize), (100, 3), (2 << 20, 0), ((2 << 20) + 5, 4095), (9 << 20, 1), ((6 << 20) + 123, 77)] {
+            let mut v: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let part = &v[skip.min(len)..];
+            prefer_huge_pages(part.as_ptr(), part.len());
+            assert!(v.iter().enumerate().all(|(i, &b)| b == (i * 31 + 7) as u8), "len {len}");
+            // Still writable afterwards.
+            v.iter_mut().for_each(|b| *b = b.wrapping_add(1));
+            assert!(v.iter().enumerate().all(|(i, &b)| b == ((i * 31 + 7) as u8).wrapping_add(1)), "len {len}");
+        }
+    }
 
     /// A slide must keep the bytes `from..to` in order, whatever backs the window.
     #[test]

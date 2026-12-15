@@ -163,3 +163,62 @@ fn far_matches_followed_by_every_kind_of_symbol() {
         }
     }
 }
+
+/// A table that compresses more than 50:1: its check is computed in pieces (`PIECE` in
+/// `src/block.rs`) and matches from over 1 MiB back are pending when a piece ends.
+#[test]
+fn large_chunks_of_long_matches_and_runs() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut rows: Vec<Vec<u8>> = Vec::new();
+    let mut data = Vec::new();
+    while data.len() < 12 << 20 {
+        let mut row = Vec::new();
+        if !rows.is_empty() && rng.random_range(0..4) != 0 {
+            // An earlier row, near or far, with a few bytes changed.
+            row = rows[rng.random_range(0..rows.len())].clone();
+            for _ in 0..rng.random_range(0..3) {
+                let i = rng.random_range(0..row.len() - 1);
+                row[i] = b'0' + rng.random_range(0..10);
+            }
+        } else {
+            for _ in 0..rng.random_range(20..60) {
+                if rng.random_range(0..3) == 0 {
+                    // A run of one short field: a match that overlaps its own output.
+                    let field = [b"0\t".as_slice(), b"1.5\t", b"NA\t", b"\t"][rng.random_range(0..4)];
+                    for _ in 0..rng.random_range(10..400) {
+                        row.extend_from_slice(field);
+                    }
+                } else {
+                    row.extend_from_slice(format!("{}\t", rng.random_range(0..1_000_000u32)).as_bytes());
+                }
+            }
+            row.push(b'\n');
+        }
+        data.extend_from_slice(&row);
+        if rows.len() < 4000 {
+            rows.push(row);
+        }
+    }
+    let xz = xz_native::compress(&data, 6).expect("encode");
+    assert!(xz.len() * 50 < data.len(), "the test data must compress more than 50:1");
+    assert!(ours(&xz) == data, "output differs");
+
+    // Every change must still be caught, in the last bytes of the file and anywhere else.
+    let decode = |bad: &[u8]| {
+        let mut out = Vec::new();
+        decompress(bad, &mut out, Options::default()).map(|_| out)
+    };
+    for i in xz.len() - 40..xz.len() {
+        let mut bad = xz.clone();
+        bad[i] ^= 1 << (i % 8);
+        assert!(decode(&bad).is_err(), "flipped bit in byte {i} of {} not noticed", xz.len());
+    }
+    for _ in 0..60 {
+        let mut bad = xz.clone();
+        let i = rng.random_range(0..bad.len());
+        bad[i] ^= 1 << rng.random_range(0..8);
+        if let Ok(out) = decode(&bad) {
+            assert!(out == data, "flipped bit at {i} decoded to different data without an error");
+        }
+    }
+}

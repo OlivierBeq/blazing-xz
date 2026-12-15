@@ -11,13 +11,20 @@
 
 use crate::error::{Error, Result};
 use crate::lzma::shadow::{self, Code, Far, Hash};
-use crate::lzma::{decode_chunk_in, Model, Span, INPUT_PAD};
+use crate::lzma::{decode_chunk_in, decode_chunk_in_pieces, Model, Pieces, Span, INPUT_PAD};
 use crate::scan::{ChunkHeader, ChunkKind};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use crate::winbuf::WinBuf;
 
 /// Largest output of a single chunk.
 const CHUNK_MAX: usize = 1 << 21;
+
+/// Output bytes after which [`BlockDecoder::decode_in_pieces`] shows them to its sink while
+/// the chunk is still being decoded.
+const PIECE: usize = 256 << 10;
+
+/// What looks at the output of [`BlockDecoder::decode_in_pieces`].
+pub type Sink<'a> = &'a mut dyn FnMut(&[u8]);
 
 /// Output bytes after which the statistics for a shadow are first looked at (again at eight
 /// times this). A switch for the tests, as are the other statics below.
@@ -62,6 +69,10 @@ const SHADOW_REVIEW: u64 = 16 << 20;
 const SHADOW_MAX_FALLBACK: u64 = 16;
 const SHADOW_MIN_USE: u64 = 64;
 
+/// Size of the window a decoder starts with, so that a small file does not pay for mapping
+/// a large one. Output beyond it moves to the real window.
+const FIRST_WINDOW: usize = 64 << 10;
+
 /// The packed shadow of the byte window.
 struct Shadowed {
     /// A ring of one nibble per window position, written up to the write position.
@@ -95,6 +106,8 @@ pub struct BlockDecoder {
     /// Next output count at which a shadow is considered (`u64::MAX`: no more).
     probe_at: u64,
     buf: WinBuf,
+    /// Length of the real window; `buf` is shorter until the output outgrows [`FIRST_WINDOW`].
+    full_len: usize,
     /// Write position in `buf`.
     pos: usize,
     /// Valid history bytes before `pos`.
@@ -110,6 +123,16 @@ pub struct BlockDecoder {
 impl BlockDecoder {
     /// `memlimit` bounds the window allocation.
     pub fn new(dict_size: u32, memlimit: u64) -> Result<Self> {
+        Self::with_first_window(dict_size, memlimit, FIRST_WINDOW)
+    }
+
+    /// A decoder without a window, for [`decode_at_pieces`](Self::decode_at_pieces).
+    /// `memlimit` is checked as in [`new`](Self::new).
+    pub fn without_window(dict_size: u32, memlimit: u64) -> Result<Self> {
+        Self::with_first_window(dict_size, memlimit, 0)
+    }
+
+    fn with_first_window(dict_size: u32, memlimit: u64, first: usize) -> Result<Self> {
         let dict = (dict_size as usize).max(4096);
         let slack = dict.clamp(4 * CHUNK_MAX, 64 << 20);
         let needed = dict as u64 + slack as u64;
@@ -120,7 +143,9 @@ impl BlockDecoder {
             shadow: None,
             memlimit,
             probe_at: first_probe(dict),
-            buf: WinBuf::new(dict + slack, WIN_MODE.load(Ordering::Relaxed)),
+            // `span` replaces it by the real window when it is full.
+            buf: WinBuf::new(first.min(dict + slack), 0),
+            full_len: dict + slack,
             pos: 0,
             history: 0,
             dict_size: dict,
@@ -129,6 +154,11 @@ impl BlockDecoder {
             need_dict_reset: true,
             need_props: true,
         })
+    }
+
+    /// True if this decoder can decode a block with `dict_size` after a [`restart`](Self::restart).
+    pub fn has_dict_size(&self, dict_size: u32) -> bool {
+        self.dict_size == (dict_size as usize).max(4096)
     }
 
     /// Back to the state of a new decoder (the next chunk must reset the dictionary and carry
@@ -145,6 +175,13 @@ impl BlockDecoder {
 
     /// Where the next chunk of `len` bytes will be decoded.
     fn span(&mut self, len: usize) -> Span {
+        if self.pos + len > self.buf.len() && self.buf.len() < self.full_len {
+            // The first window is full: the history moves to the same positions of the real one.
+            let mut full = WinBuf::new(self.full_len, WIN_MODE.load(Ordering::Relaxed));
+            let from = self.pos - self.history;
+            full[from..self.pos].copy_from_slice(&self.buf[from..self.pos]);
+            self.buf = full;
+        }
         if self.pos + len > self.buf.len() {
             // The history goes back to the front, or nearly: a window that moves its pages
             // moves whole units of them, and leaves the rest of the distance.
@@ -215,15 +252,27 @@ impl BlockDecoder {
             self.consider_shadow();
         }
         if self.shadow.is_some() {
-            return self.decode_in_shadow(h, input);
+            return self.decode_in_shadow(h, input, None).map(|(bytes, _)| bytes);
         }
-        self.decode_in_bytes(h, input)
+        self.decode_in_bytes(h, input, None).map(|(bytes, _)| bytes)
+    }
+
+    /// As [`decode_in_plain`](Self::decode_in_plain), but a large chunk's output is also shown
+    /// to `sink` in pieces while it is decoded. Returns the bytes and how many `sink` has seen.
+    pub fn decode_in_pieces(&mut self, h: &ChunkHeader, input: &[u8], sink: Sink<'_>) -> Result<(&[u8], usize)> {
+        if self.position >= self.probe_at && self.shadow.is_none() {
+            self.consider_shadow();
+        }
+        if self.shadow.is_some() {
+            return self.decode_in_shadow(h, input, Some(sink));
+        }
+        self.decode_in_bytes(h, input, Some(sink))
     }
 
     /// The byte-window decode with a shadow: far match sources are read from the shadow, and
     /// the chunk's output is added to it.
     #[inline(never)]
-    fn decode_in_shadow(&mut self, h: &ChunkHeader, input: &[u8]) -> Result<&[u8]> {
+    fn decode_in_shadow(&mut self, h: &ChunkHeader, input: &[u8], sink: Option<Sink<'_>>) -> Result<(&[u8], usize)> {
         let packed = h.packed as usize;
         if input.len() < packed {
             return Err(Error::Truncated);
@@ -232,26 +281,51 @@ impl BlockDecoder {
         let len = h.unpacked as usize;
         let span = self.span(len);
         let s = self.shadow.as_mut().expect("shadow");
+        let seen = Self::chunk_with_shadow(s, &mut self.model, h, input, &mut self.buf, span, sink)?;
+        self.review_shadow();
+        Ok((self.commit(len), seen))
+    }
+
+    /// One chunk decoded at `span` of `buf` with its shadow `s`. Returns the bytes `sink` has
+    /// seen. The caller has checked that `input` holds the payload.
+    #[inline(always)]
+    fn chunk_with_shadow(
+        s: &mut Shadowed,
+        model: &mut Option<Model>,
+        h: &ChunkHeader,
+        input: &[u8],
+        buf: &mut [u8],
+        span: Span,
+        sink: Option<Sink<'_>>,
+    ) -> Result<usize> {
+        let (packed, len) = (h.packed as usize, span.len);
+        // In pieces only if there are at least two.
+        let mut pieces = match sink {
+            Some(sink) if len > PIECE + PIECE / 2 => Some(Pieces { size: PIECE, handed: span.start, sink }),
+            _ => None,
+        };
         if h.kind.is_lzma() {
-            let model = self.model.as_mut().expect("props seen");
+            let model = model.as_mut().expect("props seen");
             // The shadow loop is built for `lc = 3, lp = 0, pb = 2` and padded input; any
             // other chunk reads the byte window only.
             if model.is_lc3_lp0_pb2() && input.len() >= packed + INPUT_PAD {
                 let mut far = Far::new(&s.sh, s.off, &s.code, SHADOW_MIN_DIST.load(Ordering::Relaxed), s.simd);
-                let res = shadow::decode_chunk_far(model, input, packed, &mut self.buf, span, &mut far);
+                let res = shadow::decode_chunk_far(model, input, packed, buf, span, &mut far, pieces.as_mut());
                 s.served += far.served;
                 s.fallbacks += far.fallbacks;
                 SHADOW_SERVED.fetch_add(far.served as usize, Ordering::Relaxed);
                 SHADOW_FALLBACKS.fetch_add(far.fallbacks as usize, Ordering::Relaxed);
                 res?;
+            } else if let Some(p) = pieces.as_mut() {
+                decode_chunk_in_pieces(model, input, packed, buf, span, p)?;
             } else {
-                decode_chunk_in(model, input, packed, &mut self.buf, span)?;
+                decode_chunk_in(model, input, packed, buf, span)?;
             }
         } else {
-            self.buf[span.start..span.start + len].copy_from_slice(&input[..packed]);
+            buf[span.start..span.start + len].copy_from_slice(&input[..packed]);
         }
         let ring = (s.sh.len() - shadow::MIRROR) * 2;
-        shadow::pack(&mut s.sh, &s.code, s.hash.as_ref(), s.simd, span.start.wrapping_add(s.off) & (ring - 1), &self.buf[span.start..span.start + len]);
+        shadow::pack(&mut s.sh, &s.code, s.hash.as_ref(), s.simd, span.start.wrapping_add(s.off) & (ring - 1), &buf[span.start..span.start + len]);
         s.out += len as u64;
         // Window bytes beyond the shadow's distance are read from the shadow from now on:
         // evict from the caches what this chunk pushed past that distance.
@@ -259,8 +333,16 @@ impl BlockDecoder {
         let end = (span.start + len).saturating_sub(dead);
         let from = end.saturating_sub(len + 128).max(span.start - span.history);
         if from < end {
-            shadow::evict(&self.buf[from..end]);
+            shadow::evict(&buf[from..end]);
         }
+        // What `sink` has seen (of an uncompressed chunk: nothing).
+        Ok(pieces.map_or(0, |p| p.handed - span.start))
+    }
+
+    /// Drops the shadow if it does not pay, once enough output has gone by.
+    #[inline(always)]
+    fn review_shadow(&mut self) {
+        let Some(s) = self.shadow.as_mut() else { return };
         if s.out >= SHADOW_REVIEW {
             let pays = s.fallbacks * SHADOW_MAX_FALLBACK <= s.served && s.served * SHADOW_MIN_USE >= s.out;
             (s.served, s.fallbacks, s.out) = (0, 0, 0);
@@ -270,13 +352,12 @@ impl BlockDecoder {
                 self.probe_at = u64::MAX;
             }
         }
-        Ok(self.commit(len))
     }
 
     /// The byte-window decode of [`decode_in_plain`](Self::decode_in_plain). Out of line so
     /// that the hot loop compiled into it does not share a function with the shadow path.
     #[inline(never)]
-    fn decode_in_bytes(&mut self, h: &ChunkHeader, input: &[u8]) -> Result<&[u8]> {
+    fn decode_in_bytes(&mut self, h: &ChunkHeader, input: &[u8], sink: Option<Sink<'_>>) -> Result<(&[u8], usize)> {
         self.shadow = None;
         let packed = h.packed as usize;
         if input.len() < packed {
@@ -285,58 +366,87 @@ impl BlockDecoder {
         self.prepare(h)?;
         let len = h.unpacked as usize;
         let span = self.span(len);
+        let seen = Self::chunk_in_bytes(&mut self.model, h, input, &mut self.buf, span, sink)?;
+        Ok((self.commit(len), seen))
+    }
+
+    /// One chunk decoded at `span` of `buf`, without shadow. Returns the bytes `sink` has
+    /// seen. The caller has checked that `input` holds the payload.
+    #[inline(always)]
+    fn chunk_in_bytes(model: &mut Option<Model>, h: &ChunkHeader, input: &[u8], buf: &mut [u8], span: Span, sink: Option<Sink<'_>>) -> Result<usize> {
+        let (packed, len) = (h.packed as usize, span.len);
+        // Bytes of the chunk that `sink` has seen.
+        let mut seen = 0;
         if h.kind.is_lzma() {
-            let model = self.model.as_mut().expect("props seen");
-            decode_chunk_in(model, input, packed, &mut self.buf, span)?;
+            let model = model.as_mut().expect("props seen");
+            match sink {
+                // In pieces only if there are at least two.
+                Some(sink) if len > PIECE + PIECE / 2 => {
+                    let mut pieces = Pieces { size: PIECE, handed: span.start, sink };
+                    decode_chunk_in_pieces(model, input, packed, buf, span, &mut pieces)?;
+                    seen = pieces.handed - span.start;
+                }
+                _ => decode_chunk_in(model, input, packed, buf, span)?,
+            }
         } else {
-            self.buf[span.start..span.start + len].copy_from_slice(&input[..packed]);
+            buf[span.start..span.start + len].copy_from_slice(&input[..packed]);
         }
-        Ok(self.commit(len))
+        Ok(seen)
     }
 
     /// Looks at the last bytes of history and, if 15 byte values cover nearly all of them,
     /// gives the window a shadow in 4-bit codes of those values.
     fn consider_shadow(&mut self) {
+        let start = self.pos - self.history;
+        self.shadow = Self::shadow_of(&mut self.probe_at, self.dict_size, (self.buf.len() as u64, self.memlimit), &self.buf[start..self.pos], start);
+    }
+
+    /// The shadow of `hist`, at position `start` of its buffer, if one is wanted. `mem` is the
+    /// memory the buffer counts for, and the limit.
+    fn shadow_of(probe_at: &mut u64, dict_size: usize, mem: (u64, u64), hist: &[u8], start: usize) -> Option<Box<Shadowed>> {
         let mode = SHADOW_MODE.load(Ordering::Relaxed);
         let forced = mode == 2;
-        self.probe_at = if forced || self.probe_at > SHADOW_PROBE.load(Ordering::Relaxed) as u64 { u64::MAX } else { self.probe_at * 8 };
-        let sample = &self.buf[self.pos - self.history.min(SHADOW_SAMPLE)..self.pos];
+        *probe_at = if forced || *probe_at > SHADOW_PROBE.load(Ordering::Relaxed) as u64 { u64::MAX } else { *probe_at * 8 };
+        let sample = &hist[hist.len() - hist.len().min(SHADOW_SAMPLE)..];
         let small = sample.len() < SHADOW_SAMPLE.min(SHADOW_PROBE.load(Ordering::Relaxed));
         if small && !forced {
             // Too little history (a dictionary reset just before): no basis for a code.
-            return;
+            return None;
         }
-        let mut hist = [0usize; 256];
+        let mut counts = [0usize; 256];
         for &b in sample {
-            hist[b as usize] += 1;
+            counts[b as usize] += 1;
         }
         let mut order: Vec<u8> = (0..=255).collect();
-        order.sort_by_key(|&b| std::cmp::Reverse(hist[b as usize]));
-        let covered: usize = order[..15].iter().map(|&b| hist[b as usize]).sum();
+        order.sort_by_key(|&b| std::cmp::Reverse(counts[b as usize]));
+        let covered: usize = order[..15].iter().map(|&b| counts[b as usize]).sum();
         let top: [u8; 15] = order[..15].try_into().expect("15 values");
         let enter = if shadow::simd_available() { SHADOW_ESC_ENTER } else { SHADOW_ESC_ENTER_PORTABLE };
-        if forced || (self.dict_size >= SHADOW_MIN_DICT && (sample.len() - covered) * enter <= sample.len()) {
-            self.make_shadow(&top);
+        if forced || (dict_size >= SHADOW_MIN_DICT && (sample.len() - covered) * enter <= sample.len()) {
+            return Self::make_shadow(&top, dict_size, mem, hist, start);
         }
+        None
     }
 
-    /// Creates the shadow of the window's history with the code for the byte values `top`.
-    /// With the vector forms, in automatic mode, only if those values have a hash, which
-    /// packing a chunk fast needs.
-    fn make_shadow(&mut self, top: &[u8; 15]) {
+    /// Creates the shadow of the history `hist` (see [`shadow_of`](Self::shadow_of)) with the
+    /// code for the byte values `top`. With the vector forms, in automatic mode, only if
+    /// those values have a hash, which packing a chunk fast needs.
+    fn make_shadow(top: &[u8; 15], dict_size: usize, mem: (u64, u64), hist: &[u8], start: usize) -> Option<Box<Shadowed>> {
         let force = SHADOW_MODE.load(Ordering::Relaxed) == 2;
-        let bytes = shadow::ring_bytes(self.dict_size, CHUNK_MAX);
-        if (self.buf.len() + bytes) as u64 > self.memlimit {
-            return;
+        let bytes = shadow::ring_bytes(dict_size, CHUNK_MAX);
+        if mem.0 + bytes as u64 > mem.1 {
+            return None;
         }
         let simd = shadow::simd_available();
         let (hash, by_code) = match shadow::find_hash(top) {
             Some((h, c)) => (Some(h), c),
             None if force || !simd => (None, *top),
-            None => return,
+            None => return None,
         };
+        let sh = vec![0; bytes];
+        crate::winbuf::prefer_huge_pages(sh.as_ptr(), sh.len());
         let mut s = Box::new(Shadowed {
-            sh: vec![0; bytes],
+            sh,
             off: 0,
             code: Code::new(&by_code),
             hash,
@@ -345,12 +455,11 @@ impl BlockDecoder {
             fallbacks: 0,
             out: 0,
         });
-        // Window position 0 is ring position 0 until the window slides.
-        let start = self.pos - self.history;
+        // Buffer position 0 is ring position 0 (until a window slides).
         let ring = (s.sh.len() - shadow::MIRROR) * 2;
-        shadow::pack(&mut s.sh, &s.code, s.hash.as_ref(), s.simd, start & (ring - 1), &self.buf[start..self.pos]);
-        self.shadow = Some(s);
+        shadow::pack(&mut s.sh, &s.code, s.hash.as_ref(), s.simd, start & (ring - 1), hist);
         SHADOW_SWITCHES.fetch_add(1, Ordering::Relaxed);
+        Some(s)
     }
 
     /// Decodes one chunk into `out[pos..]`, where `out[..pos]` holds everything decoded since
@@ -383,5 +492,43 @@ impl BlockDecoder {
         self.history = (self.history + len).min(self.dict_size);
         self.position += len as u64;
         Ok(())
+    }
+
+    /// As [`decode_at`](Self::decode_at), with a shadow of `out` when it pays and `sink` as in
+    /// [`decode_in_pieces`](Self::decode_in_pieces). Returns how many bytes `sink` has seen.
+    /// Up to 31 bytes of `out` after the chunk may be written.
+    pub fn decode_at_pieces(&mut self, h: &ChunkHeader, input: &[u8], out: &mut [u8], pos: usize, sink: Option<Sink<'_>>) -> Result<usize> {
+        let packed = h.packed as usize;
+        let len = h.unpacked as usize;
+        if input.len() < packed {
+            return Err(Error::Truncated);
+        }
+        if out.len().saturating_sub(pos) < len {
+            return Err(Error::Corrupt("chunk span outside the window"));
+        }
+        if self.position >= self.probe_at && self.shadow.is_none() {
+            // What a match may still reach; memory is counted as for the real window.
+            let start = pos - self.history.min(pos);
+            self.shadow = Self::shadow_of(&mut self.probe_at, self.dict_size, (self.full_len as u64, self.memlimit), &out[start..pos], start);
+        }
+        self.prepare(h)?;
+        let span = Span {
+            start: pos,
+            len,
+            history: self.history.min(pos),
+            dict_size: self.dict_size,
+            position: self.position as u32,
+        };
+        let seen = match self.shadow.as_mut() {
+            Some(s) => {
+                let seen = Self::chunk_with_shadow(s, &mut self.model, h, input, out, span, sink)?;
+                self.review_shadow();
+                seen
+            }
+            None => Self::chunk_in_bytes(&mut self.model, h, input, out, span, sink)?,
+        };
+        self.history = (self.history + len).min(self.dict_size);
+        self.position += len as u64;
+        Ok(seen)
     }
 }

@@ -14,9 +14,16 @@ pub trait ReadAt: Sync {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The whole input, if it is one slice in memory.
+    fn as_slice(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl ReadAt for [u8] {
+    fn as_slice(&self) -> Option<&[u8]> {
+        Some(self)
+    }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let Ok(off) = usize::try_from(offset) else { return Ok(0) };
         if off >= <[u8]>::len(self) {
@@ -63,7 +70,7 @@ impl ReadAt for FileInput {
 }
 
 /// Buffered view for mostly-forward access: `slice(off, len)` returns the bytes at `off`,
-/// refilling a 1 MiB buffer when the request falls outside it.
+/// refilling a 1 MiB buffer when the request falls outside it. A slice input is viewed in place.
 pub struct Window<'a, I: ReadAt + ?Sized> {
     src: &'a I,
     buf: Vec<u8>,
@@ -75,7 +82,8 @@ const WINDOW: usize = 1 << 20;
 
 impl<'a, I: ReadAt + ?Sized> Window<'a, I> {
     pub fn new(src: &'a I) -> Self {
-        Self { src, buf: vec![0; WINDOW], start: 0, filled: 0 }
+        let buf = if src.as_slice().is_some() { Vec::new() } else { vec![0; WINDOW] };
+        Self { src, buf, start: 0, filled: 0 }
     }
 
     pub fn len(&self) -> u64 {
@@ -91,6 +99,9 @@ impl<'a, I: ReadAt + ?Sized> Window<'a, I> {
         let end = off.checked_add(len as u64).ok_or(Error::Truncated)?;
         if end > self.src.len() {
             return Err(Error::Truncated);
+        }
+        if let Some(all) = self.src.as_slice() {
+            return Ok(&all[off as usize..end as usize]);
         }
         if off < self.start || end > self.start + self.filled as u64 {
             if len > self.buf.len() {

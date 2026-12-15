@@ -103,13 +103,12 @@ for line in reader.lines() {
 ```
 
 <details>
-<summary><strong>Pushing the output to a writer</strong></summary>
+<summary><strong>The whole output in memory, or pushed to a writer</strong></summary>
 
 ```rust
-use blazing_xz::{decompress_file, decompress_slice, Options};
+use blazing_xz::{decompress_file, decompress_to_vec, Options};
 
-let mut out = Vec::new();
-decompress_slice(&std::fs::read("table.tsv.xz")?, &mut out, Options::default())?;
+let table: Vec<u8> = decompress_to_vec(&std::fs::read("table.tsv.xz")?, Options::default())?;
 
 let mut dst = std::io::BufWriter::new(std::fs::File::create("table.tsv")?);
 decompress_file("table.tsv.xz", &mut dst, Options::default())?;

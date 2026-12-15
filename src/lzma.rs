@@ -83,8 +83,12 @@ static NEXT: [u16; 4096] = {
 /// The counter `p` after decoding `one`, read from [`NEXT`]. Equal to the arithmetic update
 /// for every `p < 2048`, the only values a counter of a valid model takes; the index is
 /// masked so that a corrupt model cannot read outside the table.
+/// With the feature `arith-update` it is computed instead.
 #[inline(always)]
 fn next_prob(p: u32, one: bool) -> u32 {
+    if cfg!(feature = "arith-update") {
+        return select_unpredictable(one, p.wrapping_sub(p >> 5), p.wrapping_add(2048u32.wrapping_sub(p) >> 5));
+    }
     // SAFETY: the index is below 4096, the length of `NEXT`.
     unsafe { *NEXT.as_ptr().add((2 * p as usize + one as usize) & 4095) as u32 }
 }
@@ -184,13 +188,29 @@ fn prefetch(p: *const u8) {
     unsafe {
         core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(p.cast());
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "x86", target_feature = "sse"))]
+    // SAFETY: as above; the instruction is part of SSE, which this build requires.
+    unsafe {
+        core::arch::x86::_mm_prefetch::<{ core::arch::x86::_MM_HINT_T0 }>(p.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `prfm` is a hint that never faults; nothing is read or written through `p`.
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p as usize, options(nomem, nostack, preserves_flags));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", all(target_arch = "x86", target_feature = "sse"))))]
     let _ = p;
 }
 
 /// The range decoder, over a padded input.
+///
+/// With the feature `split-range` it also carries `hi = range >> 11`, so that the range after
+/// a 1 bit is one multiply-subtract (see `mul_sub`). The values are the same.
 struct Rc<'a> {
     range: u32,
+    /// `range >> 11`, whenever a method returns.
+    #[cfg(feature = "split-range")]
+    hi: u32,
     code: u32,
     /// Next input byte. Always inside the padded input (see `normalize`).
     ptr: *const u8,
@@ -199,10 +219,185 @@ struct Rc<'a> {
     _inp: PhantomData<&'a [u8]>,
 }
 
+/// `range - hi * p`, the range after a 1 bit, as one `msub` on AArch64 (the compiler would
+/// subtract the bound instead).
+#[cfg(feature = "split-range")]
+#[inline(always)]
+fn mul_sub(range: u32, hi: u32, p: u32) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let r: u32;
+        // SAFETY: one arithmetic instruction on registers.
+        unsafe {
+            core::arch::asm!(
+                "msub {r:w}, {h:w}, {p:w}, {a:w}",
+                h = in(reg) hi,
+                p = in(reg) p,
+                a = in(reg) range,
+                r = lateout(reg) r,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        r
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    range.wrapping_sub(hi.wrapping_mul(p))
+}
+
+/// For a bit with counter `p`: `(bound, rest, bound >> 11, rest >> 11)`, where `rest` is the
+/// range after a 1 bit. In assembly on AArch64, as [`mul_sub`].
+#[cfg(feature = "split-range")]
+#[inline(always)]
+fn both_arms(range: u32, hi: u32, p: u32) -> (u32, u32, u32, u32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (bound, rest, bound_hi, rest_hi): (u32, u32, u32, u32);
+        // SAFETY: arithmetic on registers only.
+        unsafe {
+            core::arch::asm!(
+                "mul {b:w}, {h:w}, {p:w}",
+                "msub {r:w}, {h:w}, {p:w}, {a:w}",
+                "lsr {bh:w}, {b:w}, #11",
+                "lsr {rh:w}, {r:w}, #11",
+                h = in(reg) hi,
+                p = in(reg) p,
+                a = in(reg) range,
+                // `bound` is written while the inputs are still needed; the others are not.
+                b = out(reg) bound,
+                r = lateout(reg) rest,
+                bh = lateout(reg) bound_hi,
+                rh = lateout(reg) rest_hi,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        (bound, rest, bound_hi, rest_hi)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let bound = hi.wrapping_mul(p);
+        let rest = range.wrapping_sub(bound);
+        (bound, rest, bound >> 11, rest >> 11)
+    }
+}
+
+/// The arithmetic of one modelled bit, in the plain form (see [`Rc`]). The counter and the
+/// normalisation are the caller's.
+#[cfg(not(feature = "split-range"))]
 impl Rc<'_> {
+    /// The bound of a bit with counter `p`.
+    #[inline(always)]
+    fn bound(&self, p: u32) -> u32 {
+        (self.range >> 11) * p
+    }
+
+    /// [`bound`](Self::bound) for a counter that is still in memory.
+    #[inline(always)]
+    fn bound_at(&self, p: &u16) -> u32 {
+        (self.range >> 11) * (*p as u32)
+    }
+
+    /// Takes the bit as 0 (`code < bound`).
+    #[inline(always)]
+    fn zero(&mut self, bound: u32) {
+        self.range = bound;
+    }
+
+    /// Takes the bit as 1 (`code >= bound`).
+    #[inline(always)]
+    fn one(&mut self, bound: u32, _p: u32) {
+        self.range -= bound;
+        self.code -= bound;
+    }
+
+    /// Decodes the bit without a branch on its value.
+    #[inline(always)]
+    fn select(&mut self, p: u32) -> bool {
+        let bound = (self.range >> 11) * p;
+        let one = self.code >= bound;
+        self.range = select_unpredictable(one, self.range.wrapping_sub(bound), bound);
+        self.code = select_unpredictable(one, self.code.wrapping_sub(bound), self.code);
+        one
+    }
+
+    /// Called after `range` was written directly.
+    #[inline(always)]
+    fn sync(&mut self) {}
+}
+
+/// The arithmetic of one modelled bit, in the split form (see [`Rc`]).
+#[cfg(feature = "split-range")]
+impl Rc<'_> {
+    /// The bound of a bit with counter `p`.
+    #[inline(always)]
+    fn bound(&self, p: u32) -> u32 {
+        debug_assert!(self.hi == self.range >> 11);
+        self.hi.wrapping_mul(p)
+    }
+
+    /// [`bound`](Self::bound) for a counter that is still in memory.
+    #[inline(always)]
+    fn bound_at(&self, p: &u16) -> u32 {
+        self.bound(*p as u32)
+    }
+
+    /// Takes the bit as 0 (`code < bound`).
+    #[inline(always)]
+    fn zero(&mut self, bound: u32) {
+        self.range = bound;
+        self.hi = bound >> 11;
+    }
+
+    /// Takes the bit as 1 (`code >= bound`).
+    #[inline(always)]
+    fn one(&mut self, bound: u32, p: u32) {
+        self.range = mul_sub(self.range, self.hi, p);
+        self.hi = self.range >> 11;
+        self.code = self.code.wrapping_sub(bound);
+    }
+
+    /// Decodes the bit without a branch on its value.
+    #[inline(always)]
+    fn select(&mut self, p: u32) -> bool {
+        debug_assert!(self.hi == self.range >> 11);
+        let (bound, rest, bound_hi, rest_hi) = both_arms(self.range, self.hi, p);
+        let one = self.code >= bound;
+        self.range = select_unpredictable(one, rest, bound);
+        self.hi = select_unpredictable(one, rest_hi, bound_hi);
+        self.code = select_unpredictable(one, self.code.wrapping_sub(bound), self.code);
+        one
+    }
+
+    /// Called after `range` was written directly: brings `hi` up to date.
+    #[inline(always)]
+    fn sync(&mut self) {
+        self.hi = self.range >> 11;
+    }
+}
+
+impl<'a> Rc<'a> {
+    /// A decoder in the given state whose next input byte is at `ptr`; `end` is the end of
+    /// the payload.
+    #[inline(always)]
+    fn new(range: u32, code: u32, ptr: *const u8, end: *const u8) -> Self {
+        Self {
+            range,
+            #[cfg(feature = "split-range")]
+            hi: range >> 11,
+            code,
+            ptr,
+            end,
+            _inp: PhantomData,
+        }
+    }
+
     #[inline(always)]
     fn normalize(&mut self) {
         if self.range < TOP {
+            // `(range << 8) >> 11`, without waiting for the shift below.
+            #[cfg(feature = "split-range")]
+            {
+                self.hi = self.range >> 3;
+            }
             self.range <<= 8;
             // SAFETY: the input is the chunk payload followed by `INPUT_PAD` readable bytes. The
             // main loop checks `ptr <= end` before every symbol, and one symbol reads fewer
@@ -224,14 +419,13 @@ impl Rc<'_> {
         // model's own masks (`state < 12`, `pos_state < 16`, tree symbols below their limit,
         // literal context below `1 << (lc + lp)`), all inside the `probs` allocation.
         let p = unsafe { probs.get_unchecked_mut(idx) };
-        let bound = (self.range >> 11) * (*p as u32);
+        let bound = self.bound_at(p);
         if self.code < bound {
-            self.range = bound;
+            self.zero(bound);
             *p += (2048 - *p) >> 5;
             0
         } else {
-            self.range -= bound;
-            self.code -= bound;
+            self.one(bound, *p as u32);
             *p -= *p >> 5;
             1
         }
@@ -251,26 +445,23 @@ impl Rc<'_> {
         let c1 = *kids.add(1) as u32;
         self.normalize();
         let p = *pv;
-        let bound = (self.range >> 11) * p;
         if BRANCHY & kind != 0 {
+            let bound = self.bound(p);
             let one = self.code >= bound;
             if one {
-                self.range -= bound;
-                self.code -= bound;
+                self.one(bound, p);
                 *node.add(*sym) = (p - (p >> 5)) as u16;
                 *sym = 2 * *sym + 1;
                 *pv = c1;
             } else {
-                self.range = bound;
+                self.zero(bound);
                 *node.add(*sym) = (p + ((2048 - p) >> 5)) as u16;
                 *sym *= 2;
                 *pv = c0;
             }
             return one as u32;
         }
-        let one = self.code >= bound;
-        self.range = select_unpredictable(one, self.range.wrapping_sub(bound), bound);
-        self.code = select_unpredictable(one, self.code.wrapping_sub(bound), self.code);
+        let one = self.select(p);
         *node.add(*sym) = next_prob(p, one) as u16;
         *sym = 2 * *sym + one as usize;
         *pv = select_unpredictable(one, c1, c0);
@@ -372,6 +563,7 @@ impl Rc<'_> {
             self.code = select_unpredictable(one, self.code.wrapping_sub(self.range), self.code);
             dest = (dest << 1) | one as u32;
         }
+        self.sync();
         dest
     }
 
@@ -456,19 +648,23 @@ impl Rc<'_> {
         }
         self.code = rest as u32;
         self.range = d as u32;
+        self.sync();
         // SAFETY: `8t <= 40`, inside the 8 bytes just read.
         self.ptr = unsafe { self.ptr.add((t8 >> 3) as usize) };
         (dest << n) | v
     }
 
     #[inline(always)]
-    fn len(&mut self, probs: &mut [u16], coder: usize, pos_state: usize, sel: u32) -> usize {
+    fn len(&mut self, probs: &mut [u16], coder: usize, pos_state: usize, sel: u32) -> (usize, usize) {
+        // The second value is the distance-slot coder, `min(len - 2, 3)`, a constant for the
+        // mid and high trees so that it does not wait for the last length bit.
         if self.bit(probs, coder) == 0 {
-            2 + (self.tree_sel(probs, coder + LEN_LOW + pos_state * 8, 3, K_LEN, sel & 7) - 8) as usize
+            let l = (self.tree_sel(probs, coder + LEN_LOW + pos_state * 8, 3, K_LEN, sel & 7) - 8) as usize;
+            (2 + l, l.min(3))
         } else if self.bit(probs, coder + LEN_CHOICE2) == 0 {
-            10 + (self.tree_sel(probs, coder + LEN_MID + pos_state * 8, 3, K_LEN, (sel >> 3) & 7) - 8) as usize
+            (10 + (self.tree_sel(probs, coder + LEN_MID + pos_state * 8, 3, K_LEN, (sel >> 3) & 7) - 8) as usize, 3)
         } else {
-            18 + (self.tree_sel(probs, coder + LEN_HIGH, 8, K_LEN, sel >> 6) - 256) as usize
+            (18 + (self.tree_sel(probs, coder + LEN_HIGH, 8, K_LEN, sel >> 6) - 256) as usize, 3)
         }
     }
 }
@@ -583,7 +779,30 @@ pub fn decode_chunk_in(
     span: Span,
 ) -> Result<()> {
     let mut pos = span.start;
-    decode_inner(model, input, payload_len.min(input.len()), buf, span, &mut pos)
+    decode_inner(model, input, payload_len.min(input.len()), buf, span, &mut pos, None)
+}
+
+/// Shows a chunk's output to `sink` while it is decoded, every `size` bytes or a little more,
+/// while the bytes are still in cache.
+pub struct Pieces<'a> {
+    pub size: usize,
+    /// Index in the window of the first output byte not given to `sink` yet.
+    pub handed: usize,
+    pub sink: &'a mut dyn FnMut(&[u8]),
+}
+
+/// As [`decode_chunk_in`], showing the output to `pieces.sink` in pieces. On a corrupt chunk
+/// the sink may have seen wrong bytes.
+pub fn decode_chunk_in_pieces(
+    model: &mut Model,
+    input: &[u8],
+    payload_len: usize,
+    buf: &mut [u8],
+    span: Span,
+    pieces: &mut Pieces<'_>,
+) -> Result<()> {
+    let mut pos = span.start;
+    decode_inner(model, input, payload_len.min(input.len()), buf, span, &mut pos, Some(pieces))
 }
 
 fn decode_inner(
@@ -593,6 +812,7 @@ fn decode_inner(
     buf: &mut [u8],
     span: Span,
     pos_out: &mut usize,
+    pieces: Option<&mut Pieces<'_>>,
 ) -> Result<()> {
     if payload_len < 5 {
         return Err(Error::Corrupt("LZMA chunk shorter than the range coder header"));
@@ -607,9 +827,14 @@ fn decode_inner(
     if input.len() >= payload_len + INPUT_PAD {
         // The usual `lc/lp/pb` get a copy of the decoder with those values as constants.
         if (model.lc, model.lp_mask, model.pos_mask) == (3, 0, 3) {
-            return decode_padded::<Chunk, true, NoFar>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar);
+            // A separate copy of the loop for pieces, so whole chunks keep one without stops.
+            if pieces.is_some() {
+                return decode_padded::<Chunk, true, NoFar, true>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar, pieces);
+            }
+            return decode_padded::<Chunk, true, NoFar, false>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar, None);
         }
-        return decode_padded::<Chunk, false, NoFar>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar);
+        // Other settings are decoded whole, without calling the sink.
+        return decode_padded::<Chunk, false, NoFar, false>(model, input, payload_len, buf, span, pos_out, Chunk, NoFar, None);
     }
     thread_local! {
         static PADDED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -619,7 +844,7 @@ fn decode_inner(
         padded.clear();
         padded.extend_from_slice(&input[..payload_len]);
         padded.resize(payload_len + INPUT_PAD, 0);
-        decode_padded::<Chunk, false, NoFar>(model, &padded, payload_len, buf, span, pos_out, Chunk, NoFar)
+        decode_padded::<Chunk, false, NoFar, false>(model, &padded, payload_len, buf, span, pos_out, Chunk, NoFar, None)
     })
 }
 
@@ -702,15 +927,22 @@ pub fn decode_lzma1(
     }
     assert!(inp.len() >= limit + INPUT_PAD && st.pend == 0 && !st.eos);
     if (model.lc, model.lp_mask, model.pos_mask) == (3, 0, 3) {
-        return decode_padded::<&mut Lzma1, true, NoFar>(model, inp, limit, buf, span, pos_out, st, NoFar);
+        return decode_padded::<&mut Lzma1, true, NoFar, false>(model, inp, limit, buf, span, pos_out, st, NoFar, None);
     }
-    decode_padded::<&mut Lzma1, false, NoFar>(model, inp, limit, buf, span, pos_out, st, NoFar)
+    decode_padded::<&mut Lzma1, false, NoFar, false>(model, inp, limit, buf, span, pos_out, st, NoFar, None)
 }
 
+/// Matches at least this long are copied by [`copy_long`].
+const LONG_COPY: usize = 64;
+
 /// Copies a match of `len` bytes from `dist` back to `buf[p..]`. The caller has checked that
-/// the match lies inside the window: `1 <= dist <= p` and `p + len <= buf.len()`.
+/// the match lies inside the window: `1 <= dist <= p` and `p + len <= buf.len()`. Up to 31
+/// bytes after the match may be written too.
 #[inline(always)]
 fn copy_match(buf: &mut [u8], p: usize, dist: usize, len: usize) {
+    if len >= LONG_COPY && dist >= 32 && p + len + 32 <= buf.len() {
+        return copy_long(buf, p, dist, len);
+    }
     if dist >= 8 && p + len + 8 <= buf.len() {
         // Copy in 8-byte steps, possibly writing up to 7 bytes past the match. Those bytes
         // are not output yet, and `dist >= 8` means a step never reads what it writes.
@@ -729,9 +961,55 @@ fn copy_match(buf: &mut [u8], p: usize, dist: usize, len: usize) {
     } else if dist >= len {
         buf.copy_within(p - dist..p - dist + len, p);
     } else {
-        for i in p..p + len {
-            buf[i] = buf[i - dist];
+        copy_overlap(buf, p, dist, len);
+    }
+}
+
+/// [`copy_match`] for a long match from 32 bytes back or more, in 32-byte steps that may write
+/// up to 31 bytes past the match.
+#[inline(never)]
+fn copy_long(buf: &mut [u8], p: usize, dist: usize, len: usize) {
+    debug_assert!(dist >= 32 && dist <= p && p + len + 32 <= buf.len());
+    let mut done = 0;
+    while done < len {
+        // SAFETY: `32 <= dist <= p` and `p + len + 32 <= buf.len()`, so both 32 bytes are inside `buf`.
+        unsafe {
+            let base = buf.as_mut_ptr();
+            let block = base.add(p - dist + done).cast::<[u8; 32]>().read_unaligned();
+            base.add(p + done).cast::<[u8; 32]>().write_unaligned(block);
         }
+        done += 32;
+    }
+}
+
+/// [`copy_match`] for a match that overlaps its own output (`dist < len`). For `dist < 8` the
+/// repeated pattern is built once in a word and stored a word at a time.
+#[inline(never)]
+fn copy_overlap(buf: &mut [u8], p: usize, dist: usize, len: usize) {
+    if dist < 8 && p + len + 8 <= buf.len() {
+        debug_assert!(dist >= 1 && dist <= p);
+        // SAFETY: `dist <= p` and `p + len + 8 <= buf.len()`: the load and stores are inside `buf`.
+        unsafe {
+            let base = buf.as_mut_ptr();
+            let mut pattern = u64::from_le(base.add(p - dist).cast::<u64>().read_unaligned());
+            // Double the `dist` bytes until they fill the word; the period stays `dist`.
+            pattern &= !0u64 >> (64 - 8 * dist);
+            let mut have = dist;
+            while have < 8 {
+                pattern |= pattern << (8 * have);
+                have *= 2;
+            }
+            let step = 8 - 8 % dist;
+            let mut done = 0;
+            while done < len {
+                base.add(p + done).cast::<u64>().write_unaligned(pattern.to_le());
+                done += step;
+            }
+        }
+        return;
+    }
+    for i in p..p + len {
+        buf[i] = buf[i - dist];
     }
 }
 
@@ -756,7 +1034,7 @@ fn copy_pending(buf: &mut [u8], p: usize, dist: usize, len: usize) {
 /// allocation of this large function depends on its surroundings).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc>(
+fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc, const PIECED: bool>(
     model: &mut Model,
     inp: &[u8],
     payload_len: usize,
@@ -765,8 +1043,16 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc>(
     pos_out: &mut usize,
     mut x: X,
     mut far: F,
+    mut pieces: Option<&mut Pieces<'_>>,
 ) -> Result<()> {
     let end = span.start + span.len;
+    // Where the symbol loop stops to hand a piece over (the chunk's end without pieces).
+    let mut soft_end = end;
+    if PIECED && !X::L1 {
+        if let Some(p) = pieces.as_deref() {
+            soft_end = end.min(span.start + p.size);
+        }
+    }
     // With a shadow (`F::ON`): its first byte, and the distance from which sources are read
     // from it.
     let (sh_ptr, far_min, sh_off, sh_mask) = far.view();
@@ -777,16 +1063,10 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc>(
         // The range coder goes on where the last piece left it.
         assert!(inp.len() >= payload_len + INPUT_PAD);
         let st = x.l1();
-        Rc { range: st.range, code: st.code, ptr: inp.as_ptr(), end: inp[payload_len..].as_ptr(), _inp: PhantomData }
+        Rc::new(st.range, st.code, inp.as_ptr(), inp[payload_len..].as_ptr())
     } else {
         assert!(payload_len >= 5 && inp.len() >= payload_len + INPUT_PAD);
-        Rc {
-            range: u32::MAX,
-            code: u32::from_be_bytes([inp[1], inp[2], inp[3], inp[4]]),
-            ptr: inp[5..].as_ptr(),
-            end: inp[payload_len..].as_ptr(),
-            _inp: PhantomData,
-        }
+        Rc::new(u32::MAX, u32::from_be_bytes([inp[1], inp[2], inp[3], inp[4]]), inp[5..].as_ptr(), inp[payload_len..].as_ptr())
     };
     let probs = &mut model.probs[..];
     let (lc, lp_mask, pos_mask) = if FIXED { (3, 0, 3) } else { (model.lc, model.lp_mask, model.pos_mask) };
@@ -830,275 +1110,289 @@ fn decode_padded<X: Stream, const FIXED: bool, F: FarSrc>(
         }};
     }
 
-    'symbol: while pos < end {
-        if rc.ptr > rc.end {
-            if X::L1 {
-                // The piece of input is used up: stop between two symbols.
-                break 'symbol;
-            }
-            fail!("chunk compressed size differs from the data consumed");
-        }
-        let mut out = (pos - span.start) as u32;
-        let mut position = span.position.wrapping_add(out);
-        let mut pos_state = (position & pos_mask) as usize;
-
-        if rc.bit(probs, IS_MATCH + state * POS_STATES + pos_state) == 0 {
-            let ctx = ((position & lp_mask) << lc) + (prev >> (8 - lc));
-            let mut base = LITERAL + LIT_CODER * ctx as usize;
-            let next_pos_ctx = (position.wrapping_add(1) & lp_mask) << lc;
-            // The first literal of a run. `next_base` and `next_root` are the coder and root
-            // counter of a literal that may follow it.
-            let (mut byte, mut next_base, mut next_root);
-            if state < LIT_STATES {
-                // SAFETY: the assertion before the loop.
-                unsafe {
-                    let root = *probs.get_unchecked(base + 1) as u32;
-                    (byte, next_base, next_root) = rc.literal(probs.as_mut_ptr(), base, root, next_pos_ctx, lc);
-                }
-            } else {
-                if pend_len != 0 {
-                    // This literal needs the pending bytes: the last one is its context and
-                    // the one after the source is its match byte (`pend_dist` is `rep0 + 1`).
-                    let pair = if F::ON {
-                        // Copy and pair from the shadow if the source is far.
-                        far.flush(buf, pos - pend_len, pend_dist, pend_len)
-                    } else {
-                        copy_pending(buf, pos - pend_len, pend_dist, pend_len);
-                        // SAFETY: as for the load after a copy below.
-                        u16::from_le(unsafe { buf.as_ptr().add(pos - pend_dist - 1).cast::<u16>().read_unaligned() }) as u32
-                    };
-                    pend_len = 0;
-                    prev = pair & 0xFF;
-                    mb = pair >> 8;
-                    let ctx = ((position & lp_mask) << lc) + (prev >> (8 - lc));
-                    base = LITERAL + LIT_CODER * ctx as usize;
-                }
-                if rep0 as usize >= (pos - lo).min(span.dict_size) {
-                    fail!("match distance beyond the dictionary");
-                }
-                let match_byte = mb as usize;
-                // Matched literal: while the decoded bits equal the match byte's bits
-                // (`matching` is 0xFFFF), the counter is chosen by the next match bit; after
-                // the first difference it is a plain literal tree. Both possible next
-                // counters are loaded before the current bit is known. Their indices are
-                // `2 * sym (+ 1)` plus a term that is zero once the match is broken and is
-                // otherwise known from the match byte alone (read from `MATCHED`), so they
-                // are one AND and one ADD away from the previous bit: the loads must not
-                // delay the next step.
-                //
-                // SAFETY (all accesses below): a counter that is used has index
-                // `base + 0x100 + match bit + sym` or `base + sym` with `sym <= 0xFF`, below
-                // `base + 0x300`. The preloads of the last step use `sym <= 0x1FF`, so they
-                // stay below `base + 0x400`, inside `probs` by the assertion before the loop.
-                let mut sym = 1usize;
-                unsafe {
-                    let node = probs.as_mut_ptr().add(base);
-                    let mut matching = 0xFFFFusize;
-                    let mut idx = 0x101 + ((match_byte >> 7) << 8);
-                    let mut pv = *node.add(idx) as u32;
-                    // SAFETY: `match_byte` is a byte, and a row has 24 entries.
-                    let row = MATCHED.as_ptr().add(match_byte & 0xFF).cast::<u16>();
-                    for k in 0..8usize {
-                        let i0 = 2 * sym + (matching & *row.add(k) as usize);
-                        let i1 = 2 * sym + 1 + (matching & *row.add(8 + k) as usize);
-                        // 0xFFFF if this bit of the match byte is 0.
-                        let zero = *row.add(16 + k) as usize;
-                        let c0 = *node.add(i0) as u32;
-                        let c1 = *node.add(i1) as u32;
-                        rc.normalize();
-                        let bound = (rc.range >> 11) * pv;
-                        let one = rc.code >= bound;
-                        rc.range = select_unpredictable(one, rc.range.wrapping_sub(bound), bound);
-                        rc.code = select_unpredictable(one, rc.code.wrapping_sub(bound), rc.code);
-                        *node.add(idx) = next_prob(pv, one) as u16;
-                        sym = 2 * sym + one as usize;
-                        matching = select_unpredictable(one, matching & !zero, matching & zero);
-                        idx = select_unpredictable(one, i1, i0);
-                        pv = select_unpredictable(one, c1, c0);
-                    }
-                }
-                byte = sym as u32;
-                next_base = LITERAL + LIT_CODER * (next_pos_ctx + ((byte & 0xFF) >> (8 - lc))) as usize;
-                // SAFETY: the assertion before the loop.
-                next_root = unsafe { *probs.get_unchecked(next_base + 1) } as u32;
-            }
-            // The rest of the run: every further literal is a plain one (the state after a
-            // literal is below `LIT_STATES`) whose root counter is loaded already.
-            loop {
-                // SAFETY: `pos < end <= buf.len()`.
-                unsafe { *buf.get_unchecked_mut(pos) = byte as u8 };
-                // `prev` is not updated: a run ends in a match or the end of the chunk, and
-                // every match sets it.
-                pos += 1;
-                state = AFTER_LITERAL[state] as usize;
-                if pos >= end {
+    // One turn per piece of the output (see `Pieces`); a single turn without pieces.
+    loop {
+        'symbol: while pos < soft_end {
+            if rc.ptr > rc.end {
+                if X::L1 {
+                    // The piece of input is used up: stop between two symbols.
                     break 'symbol;
                 }
-                if rc.ptr > rc.end {
-                    if X::L1 {
-                        break 'symbol;
-                    }
-                    fail!("chunk compressed size differs from the data consumed");
-                }
-                out = (pos - span.start) as u32;
-                position = span.position.wrapping_add(out);
-                pos_state = (position & pos_mask) as usize;
-                if rc.bit(probs, IS_MATCH + state * POS_STATES + pos_state) != 0 {
-                    break;
-                }
-                let next_pos_ctx = (position.wrapping_add(1) & lp_mask) << lc;
-                // SAFETY: the assertion before the loop.
-                (byte, next_base, next_root) = unsafe { rc.literal(probs.as_mut_ptr(), next_base, next_root, next_pos_ctx, lc) };
+                fail!("chunk compressed size differs from the data consumed");
             }
-        }
+            let mut out = (pos - span.start) as u32;
+            let mut position = span.position.wrapping_add(out);
+            let mut pos_state = (position & pos_mask) as usize;
 
-        let len;
-        if rc.bit(probs, IS_REP + state) == 0 {
-            rep3 = rep2;
-            rep2 = rep1;
-            rep1 = rep0;
-            len = rc.len(probs, MATCH_LEN, pos_state, LEN_SEL_MATCH);
-            state = if state < LIT_STATES { 7 } else { 10 };
-            let dist_state = (len - 2).min(3);
-            let slot = rc.tree(probs, DIST_SLOT + dist_state * 64, 6, K_SLOT) - 64;
-            if slot < 4 {
-                rep0 = slot;
-            } else {
-                let limit = (slot >> 1) - 1;
-                rep0 = 2 + (slot & 1);
-                if slot < 14 {
-                    rep0 <<= limit;
-                    let base = DIST_SPECIAL + rep0 as usize - slot as usize - 1;
-                    rc.tree_rev(probs, base, limit, &mut rep0);
+            if rc.bit(probs, IS_MATCH + state * POS_STATES + pos_state) == 0 {
+                let ctx = ((position & lp_mask) << lc) + (prev >> (8 - lc));
+                let mut base = LITERAL + LIT_CODER * ctx as usize;
+                let next_pos_ctx = (position.wrapping_add(1) & lp_mask) << lc;
+                // The first literal of a run. `next_base` and `next_root` are the coder and root
+                // counter of a literal that may follow it.
+                let (mut byte, mut next_base, mut next_root);
+                if state < LIT_STATES {
+                    // SAFETY: the assertion before the loop.
+                    unsafe {
+                        let root = *probs.get_unchecked(base + 1) as u32;
+                        (byte, next_base, next_root) = rc.literal(probs.as_mut_ptr(), base, root, next_pos_ctx, lc);
+                    }
                 } else {
-                    rep0 = rc.direct(rep0, limit - 4) << 4;
-                    // The distance is now known up to its low four bits, which take a
-                    // while longer to decode. Far match sources are often not in cache, and
-                    // the symbol after the match usually needs the copied bytes, so start
-                    // fetching now: the line where the source starts and the line with the
-                    // byte after its end.
-                    if F::ON {
-                        // The same two lines, in the shadow if the source will be read
-                        // there (16 positions are 8 bytes; the shadow is a ring).
-                        let q = pos.wrapping_sub(rep0 as usize + 16);
-                        let in_shadow = rep0 as usize >= far_min;
-                        let r = q.wrapping_add(sh_off) & sh_mask;
-                        let first = select_unpredictable(in_shadow, sh_ptr.wrapping_add(r >> 1), buf.as_ptr().wrapping_add(q));
-                        prefetch(first);
-                        prefetch(first.wrapping_add(select_unpredictable(in_shadow, (16 + len) >> 1, 15 + len)));
-                    } else {
-                        let first = buf.as_ptr().wrapping_add(pos).wrapping_sub(rep0 as usize + 16);
-                        prefetch(first);
-                        prefetch(first.wrapping_add(15 + len));
-                    }
-                    rc.tree_rev(probs, DIST_ALIGN, 4, &mut rep0);
-                    if X::L1 && rep0 == u32::MAX {
-                        // End marker. No valid distance is this large, and only this branch
-                        // can produce it. Nothing is output; the model is not used again.
-                        x.l1().eos = true;
-                        break 'symbol;
-                    }
-                }
-            }
-        } else {
-            if rc.bit(probs, IS_REP0 + state) == 0 {
-                if rc.bit(probs, IS_REP0_LONG + state * POS_STATES + pos_state) == 0 {
-                    // Short rep: one byte from distance rep0.
                     if pend_len != 0 {
-                        if F::ON {
-                            far.flush(buf, pos - pend_len, pend_dist, pend_len);
+                        // This literal needs the pending bytes: the last one is its context and
+                        // the one after the source is its match byte (`pend_dist` is `rep0 + 1`).
+                        let pair = if F::ON {
+                            // Copy and pair from the shadow if the source is far.
+                            far.flush(buf, pos - pend_len, pend_dist, pend_len)
                         } else {
                             copy_pending(buf, pos - pend_len, pend_dist, pend_len);
-                        }
+                            // SAFETY: as for the load after a copy below.
+                            u16::from_le(unsafe { buf.as_ptr().add(pos - pend_dist - 1).cast::<u16>().read_unaligned() }) as u32
+                        };
                         pend_len = 0;
+                        prev = pair & 0xFF;
+                        mb = pair >> 8;
+                        let ctx = ((position & lp_mask) << lc) + (prev >> (8 - lc));
+                        base = LITERAL + LIT_CODER * ctx as usize;
                     }
                     if rep0 as usize >= (pos - lo).min(span.dict_size) {
                         fail!("match distance beyond the dictionary");
                     }
-                    if F::ON && rep0 as usize + 1 >= far_min {
-                        // A far source: the byte and the one after it from the shadow.
-                        let pair = far.short_rep(buf, pos, rep0 as usize + 1);
-                        prev = pair & 0xFF;
-                        mb = pair >> 8;
-                        pos += 1;
-                    } else {
-                        let b = buf[pos - rep0 as usize - 1];
-                        buf[pos] = b;
-                        prev = b as u32;
-                        pos += 1;
-                        mb = buf[pos - rep0 as usize - 1] as u32;
+                    let match_byte = mb as usize;
+                    // Matched literal: while the decoded bits equal the match byte's bits
+                    // (`matching` is 0xFFFF), the counter is chosen by the next match bit; after
+                    // the first difference it is a plain literal tree. Both possible next
+                    // counters are loaded before the current bit is known. Their indices are
+                    // `2 * sym (+ 1)` plus a term that is zero once the match is broken and is
+                    // otherwise known from the match byte alone (read from `MATCHED`), so they
+                    // are one AND and one ADD away from the previous bit: the loads must not
+                    // delay the next step.
+                    //
+                    // SAFETY (all accesses below): a counter that is used has index
+                    // `base + 0x100 + match bit + sym` or `base + sym` with `sym <= 0xFF`, below
+                    // `base + 0x300`. The preloads of the last step use `sym <= 0x1FF`, so they
+                    // stay below `base + 0x400`, inside `probs` by the assertion before the loop.
+                    let mut sym = 1usize;
+                    unsafe {
+                        let node = probs.as_mut_ptr().add(base);
+                        let mut matching = 0xFFFFusize;
+                        let mut idx = 0x101 + ((match_byte >> 7) << 8);
+                        let mut pv = *node.add(idx) as u32;
+                        // SAFETY: `match_byte` is a byte, and a row has 24 entries.
+                        let row = MATCHED.as_ptr().add(match_byte & 0xFF).cast::<u16>();
+                        for k in 0..8usize {
+                            let i0 = 2 * sym + (matching & *row.add(k) as usize);
+                            let i1 = 2 * sym + 1 + (matching & *row.add(8 + k) as usize);
+                            // 0xFFFF if this bit of the match byte is 0.
+                            let zero = *row.add(16 + k) as usize;
+                            let c0 = *node.add(i0) as u32;
+                            let c1 = *node.add(i1) as u32;
+                            rc.normalize();
+                            let one = rc.select(pv);
+                            *node.add(idx) = next_prob(pv, one) as u16;
+                            sym = 2 * sym + one as usize;
+                            matching = select_unpredictable(one, matching & !zero, matching & zero);
+                            idx = select_unpredictable(one, i1, i0);
+                            pv = select_unpredictable(one, c1, c0);
+                        }
                     }
-                    state = if state < LIT_STATES { 9 } else { 11 };
-                    continue;
+                    byte = sym as u32;
+                    next_base = LITERAL + LIT_CODER * (next_pos_ctx + ((byte & 0xFF) >> (8 - lc))) as usize;
+                    // SAFETY: the assertion before the loop.
+                    next_root = unsafe { *probs.get_unchecked(next_base + 1) } as u32;
+                }
+                // The rest of the run: every further literal is a plain one (the state after a
+                // literal is below `LIT_STATES`) whose root counter is loaded already.
+                loop {
+                    // SAFETY: `pos < end <= buf.len()`.
+                    unsafe { *buf.get_unchecked_mut(pos) = byte as u8 };
+                    // `prev` is not updated: a run ends in a match or the end of the chunk, and
+                    // every match sets it.
+                    pos += 1;
+                    state = AFTER_LITERAL[state] as usize;
+                    if pos >= end {
+                        break 'symbol;
+                    }
+                    if rc.ptr > rc.end {
+                        if X::L1 {
+                            break 'symbol;
+                        }
+                        fail!("chunk compressed size differs from the data consumed");
+                    }
+                    out = (pos - span.start) as u32;
+                    position = span.position.wrapping_add(out);
+                    pos_state = (position & pos_mask) as usize;
+                    if rc.bit(probs, IS_MATCH + state * POS_STATES + pos_state) != 0 {
+                        break;
+                    }
+                    let next_pos_ctx = (position.wrapping_add(1) & lp_mask) << lc;
+                    // SAFETY: the assertion before the loop.
+                    (byte, next_base, next_root) = unsafe { rc.literal(probs.as_mut_ptr(), next_base, next_root, next_pos_ctx, lc) };
+                }
+            }
+
+            let len;
+            if rc.bit(probs, IS_REP + state) == 0 {
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = rep0;
+                let dist_state;
+                (len, dist_state) = rc.len(probs, MATCH_LEN, pos_state, LEN_SEL_MATCH);
+                state = if state < LIT_STATES { 7 } else { 10 };
+                let slot = rc.tree(probs, DIST_SLOT + dist_state * 64, 6, K_SLOT) - 64;
+                if slot < 4 {
+                    rep0 = slot;
+                } else {
+                    let limit = (slot >> 1) - 1;
+                    rep0 = 2 + (slot & 1);
+                    if slot < 14 {
+                        rep0 <<= limit;
+                        let base = DIST_SPECIAL + rep0 as usize - slot as usize - 1;
+                        rc.tree_rev(probs, base, limit, &mut rep0);
+                    } else {
+                        rep0 = rc.direct(rep0, limit - 4) << 4;
+                        // The distance is now known up to its low four bits, which take a
+                        // while longer to decode. Far match sources are often not in cache, and
+                        // the symbol after the match usually needs the copied bytes, so start
+                        // fetching now: the line where the source starts and the line with the
+                        // byte after its end.
+                        if F::ON {
+                            // The same two lines, in the shadow if the source will be read
+                            // there (16 positions are 8 bytes; the shadow is a ring).
+                            let q = pos.wrapping_sub(rep0 as usize + 16);
+                            let in_shadow = rep0 as usize >= far_min;
+                            let r = q.wrapping_add(sh_off) & sh_mask;
+                            let first = select_unpredictable(in_shadow, sh_ptr.wrapping_add(r >> 1), buf.as_ptr().wrapping_add(q));
+                            prefetch(first);
+                            prefetch(first.wrapping_add(select_unpredictable(in_shadow, (16 + len) >> 1, 15 + len)));
+                        } else {
+                            let first = buf.as_ptr().wrapping_add(pos).wrapping_sub(rep0 as usize + 16);
+                            prefetch(first);
+                            prefetch(first.wrapping_add(15 + len));
+                        }
+                        rc.tree_rev(probs, DIST_ALIGN, 4, &mut rep0);
+                        if X::L1 && rep0 == u32::MAX {
+                            // End marker. No valid distance is this large, and only this branch
+                            // can produce it. Nothing is output; the model is not used again.
+                            x.l1().eos = true;
+                            break 'symbol;
+                        }
+                    }
                 }
             } else {
-                let dist;
-                if rc.bit(probs, IS_REP1 + state) == 0 {
-                    dist = rep1;
-                } else {
-                    if rc.bit(probs, IS_REP2 + state) == 0 {
-                        dist = rep2;
-                    } else {
-                        dist = rep3;
-                        rep3 = rep2;
+                if rc.bit(probs, IS_REP0 + state) == 0 {
+                    if rc.bit(probs, IS_REP0_LONG + state * POS_STATES + pos_state) == 0 {
+                        // Short rep: one byte from distance rep0.
+                        if pend_len != 0 {
+                            if F::ON {
+                                far.flush(buf, pos - pend_len, pend_dist, pend_len);
+                            } else {
+                                copy_pending(buf, pos - pend_len, pend_dist, pend_len);
+                            }
+                            pend_len = 0;
+                        }
+                        if rep0 as usize >= (pos - lo).min(span.dict_size) {
+                            fail!("match distance beyond the dictionary");
+                        }
+                        if F::ON && rep0 as usize + 1 >= far_min {
+                            // A far source: the byte and the one after it from the shadow.
+                            let pair = far.short_rep(buf, pos, rep0 as usize + 1);
+                            prev = pair & 0xFF;
+                            mb = pair >> 8;
+                            pos += 1;
+                        } else {
+                            let b = buf[pos - rep0 as usize - 1];
+                            buf[pos] = b;
+                            prev = b as u32;
+                            pos += 1;
+                            mb = buf[pos - rep0 as usize - 1] as u32;
+                        }
+                        state = if state < LIT_STATES { 9 } else { 11 };
+                        continue;
                     }
-                    rep2 = rep1;
+                } else {
+                    let dist;
+                    if rc.bit(probs, IS_REP1 + state) == 0 {
+                        dist = rep1;
+                    } else {
+                        if rc.bit(probs, IS_REP2 + state) == 0 {
+                            dist = rep2;
+                        } else {
+                            dist = rep3;
+                            rep3 = rep2;
+                        }
+                        rep2 = rep1;
+                    }
+                    rep1 = rep0;
+                    rep0 = dist;
                 }
-                rep1 = rep0;
-                rep0 = dist;
+                state = if state < LIT_STATES { 8 } else { 11 };
+                len = rc.len(probs, REP_LEN, pos_state, LEN_SEL_REP).0;
             }
-            state = if state < LIT_STATES { 8 } else { 11 };
-            len = rc.len(probs, REP_LEN, pos_state, LEN_SEL_REP);
+
+            if rep0 as usize >= (pos - lo).min(span.dict_size) {
+                fail!("match distance beyond the dictionary");
+            }
+            let mut len = len;
+            if len > end - pos {
+                if !X::L1 {
+                    fail!("match runs past the end of the chunk");
+                }
+                // The match straddles the end of the piece: the part that fits is copied here,
+                // the caller copies the rest (from distance `rep0`) before the next piece.
+                x.l1().pend = len - (end - pos);
+                len = end - pos;
+            }
+            let dist = rep0 as usize + 1;
+            if pend_len != 0 {
+                // The previous match is still pending and this one is decoded: copy it now.
+                if F::ON {
+                    far.flush(buf, pos - pend_len, pend_dist, pend_len);
+                } else {
+                    copy_pending(buf, pos - pend_len, pend_dist, pend_len);
+                }
+                pend_len = 0;
+            }
+            if dist >= defer_min {
+                // `prev` and `mb` are read when the copy is made, if a literal needs them.
+                pend_len = len;
+                pend_dist = dist;
+                pos += len;
+                continue;
+            }
+            copy_match(buf, pos, dist, len);
+            pos += len;
+            // The last byte copied equals the byte `dist` before it, and the byte after that one
+            // is the match byte of a literal that may follow: one load from the source gives
+            // both, without waiting for the copy's stores to be read back.
+            // SAFETY: the copy began at `pos - len`, where `dist <= pos - len - lo`, so
+            // `pos - dist - 1 >= len - 1 >= 0`; the second byte is at `pos - dist < pos`.
+            let pair = u16::from_le(unsafe { buf.as_ptr().add(pos - dist - 1).cast::<u16>().read_unaligned() }) as u32;
+            prev = pair & 0xFF;
+            mb = pair >> 8;
         }
 
-        if rep0 as usize >= (pos - lo).min(span.dict_size) {
-            fail!("match distance beyond the dictionary");
-        }
-        let mut len = len;
-        if len > end - pos {
-            if !X::L1 {
-                fail!("match runs past the end of the chunk");
-            }
-            // The match straddles the end of the piece: the part that fits is copied here,
-            // the caller copies the rest (from distance `rep0`) before the next piece.
-            x.l1().pend = len - (end - pos);
-            len = end - pos;
-        }
-        let dist = rep0 as usize + 1;
+        // Every pending copy is made at the end of a piece and of the chunk.
         if pend_len != 0 {
-            // The previous match is still pending and this one is decoded: copy it now.
-            if F::ON {
-                far.flush(buf, pos - pend_len, pend_dist, pend_len);
+            let pair = if F::ON {
+                far.flush(buf, pos - pend_len, pend_dist, pend_len)
             } else {
                 copy_pending(buf, pos - pend_len, pend_dist, pend_len);
-            }
+                // SAFETY: as for the load after a copy in the loop.
+                u16::from_le(unsafe { buf.as_ptr().add(pos - pend_dist - 1).cast::<u16>().read_unaligned() }) as u32
+            };
             pend_len = 0;
+            prev = pair & 0xFF;
+            mb = pair >> 8;
         }
-        if dist >= defer_min {
-            // `prev` and `mb` are read when the copy is made, if a literal needs them.
-            pend_len = len;
-            pend_dist = dist;
-            pos += len;
-            continue;
+        if !PIECED || X::L1 || pos >= end {
+            break;
         }
-        copy_match(buf, pos, dist, len);
-        pos += len;
-        // The last byte copied equals the byte `dist` before it, and the byte after that one
-        // is the match byte of a literal that may follow: one load from the source gives
-        // both, without waiting for the copy's stores to be read back.
-        // SAFETY: the copy began at `pos - len`, where `dist <= pos - len - lo`, so
-        // `pos - dist - 1 >= len - 1 >= 0`; the second byte is at `pos - dist < pos`.
-        let pair = u16::from_le(unsafe { buf.as_ptr().add(pos - dist - 1).cast::<u16>().read_unaligned() }) as u32;
-        prev = pair & 0xFF;
-        mb = pair >> 8;
-    }
-
-    if pend_len != 0 {
-        if F::ON {
-            far.flush(buf, pos - pend_len, pend_dist, pend_len);
-        } else {
-            copy_pending(buf, pos - pend_len, pend_dist, pend_len);
-        }
+        // The end of a piece: its bytes are final.
+        let Some(p) = pieces.as_deref_mut() else { break };
+        (p.sink)(&buf[p.handed..pos]);
+        p.handed = pos;
+        soft_end = end.min(pos + p.size);
     }
     *pos_out = pos;
     if X::L1 {
@@ -1148,6 +1442,31 @@ mod tests {
         for p in [2048u32, 4095, 65535] {
             let _ = (next_prob(p, false), next_prob(p, true));
         }
+        // The table itself, whichever form `next_prob` uses.
+        for p in 0..2048usize {
+            assert_eq!((NEXT[2 * p] as usize, NEXT[2 * p + 1] as usize), (p + ((2048 - p) >> 5), p - (p >> 5)));
+        }
+    }
+
+    /// Every form of the match copy must give what a byte-by-byte copy gives.
+    #[test]
+    fn copies_match_the_byte_loop() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        for room in [0usize, 3, 8, 31, 32, 40] {
+            for dist in 1..=40usize {
+                for len in 1..=300usize {
+                    let p = 48 + len % 5;
+                    let mut got = vec![0u8; p + len + room];
+                    rng.fill(&mut got[..]);
+                    let mut want = got.clone();
+                    for i in p..p + len {
+                        want[i] = want[i - dist];
+                    }
+                    copy_match(&mut got, p, dist, len);
+                    assert_eq!(got[..p + len], want[..p + len], "dist {dist} len {len} room {room}");
+                }
+            }
+        }
     }
 
     /// The division form of direct-bit decoding must agree with the bit-by-bit form in the
@@ -1169,7 +1488,7 @@ mod tests {
             };
             let code = if case % 7 == 0 { range - 1 - rng.random_range(0..range.min(300)) } else { rng.random_range(0..range) };
             let n = rng.random_range(1..=26);
-            let new = |inp: &[u8]| Rc { range, code, ptr: inp.as_ptr(), end: inp[16..].as_ptr(), _inp: PhantomData };
+            let new = |inp: &[u8]| Rc::new(range, code, inp.as_ptr(), inp[16..].as_ptr());
 
             // Reference: the plain loop, also checking that `code < range` holds throughout.
             let mut a = new(&inp);
@@ -1199,6 +1518,111 @@ mod tests {
             assert_eq!((b.range, b.code, b.ptr), (a.range, a.code, a.ptr), "state, case {case}: range {range:#x} code {code:#x} n {n}");
         }
         assert!(checked > 390_000);
+    }
+
+    /// In the split form, `hi` must be `range >> 11` between two operations.
+    fn consistent(rc: &Rc) -> bool {
+        rc.bound(1) == rc.range >> 11
+    }
+
+    /// Every operation of the range decoder must leave the state that the format's arithmetic,
+    /// written out here, leaves: the bit, the range, the code and the bytes consumed.
+    #[test]
+    fn bit_steps_match_the_plain_arithmetic() {
+        const LEN: usize = 1 << 14;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(13);
+        let mut inp = vec![0u8; LEN + INPUT_PAD];
+        let mut steps = 0u32;
+        for round in 0..3000u32 {
+            rng.fill(&mut inp[..LEN]);
+            // As at the start of a chunk, or any state a decoder can be in between two symbols.
+            let mut range: u32 = match round % 3 {
+                0 => u32::MAX,
+                1 => rng.random_range(1 << 24..=u32::MAX),
+                _ => rng.random_range(1 << 16..1 << 24),
+            };
+            let mut code = rng.random_range(0..range);
+            let mut at = 0usize;
+            let mut rc = Rc::new(range, code, inp.as_ptr(), inp[LEN..].as_ptr());
+            let normalize = |range: &mut u32, code: &mut u32, at: &mut usize| {
+                if *range < TOP {
+                    *range <<= 8;
+                    *code = (*code << 8) | inp[*at] as u32;
+                    *at += 1;
+                }
+            };
+            for _ in 0..1500 {
+                // Counters as a model holds them (31 to 2017), and the values at the edges.
+                let p: u32 = match rng.random_range(0..16) {
+                    0 => [0, 1, 31, 2017, 2047, 2048][rng.random_range(0..6)],
+                    1..=8 => rng.random_range(31..=2017),
+                    _ => rng.random_range(900..1200),
+                };
+                let kind = rng.random_range(0..10);
+                if kind < 8 {
+                    normalize(&mut range, &mut code, &mut at);
+                    let bound = (range >> 11) * p;
+                    let want = code >= bound;
+                    if want {
+                        range -= bound;
+                        code -= bound;
+                    } else {
+                        range = bound;
+                    }
+                    rc.normalize();
+                    let got = if kind < 4 {
+                        rc.select(p)
+                    } else {
+                        let b = rc.bound(p);
+                        assert_eq!(b, bound);
+                        if rc.code < b {
+                            rc.zero(b);
+                            false
+                        } else {
+                            rc.one(b, p);
+                            true
+                        }
+                    };
+                    assert_eq!(got, want, "bit, round {round}");
+                } else {
+                    // Direct bits: by the loop, or by the division, which also normalises.
+                    let n = if kind == 8 { rng.random_range(1..=4) } else { rng.random_range(1..=26) };
+                    let mut bits = 1u32;
+                    for _ in 0..n {
+                        normalize(&mut range, &mut code, &mut at);
+                        range >>= 1;
+                        let one = code >= range;
+                        if one {
+                            code -= range;
+                        }
+                        bits = (bits << 1) | one as u32;
+                    }
+                    let got = if kind == 8 { rc.direct_loop(1, n) } else { rc.direct_division(1, n) };
+                    assert_eq!(got, bits, "direct bits, round {round}");
+                    assert!(consistent(&rc), "round {round}");
+                    normalize(&mut range, &mut code, &mut at);
+                    rc.normalize();
+                }
+                assert!(consistent(&rc), "round {round}");
+                assert_eq!((rc.range, rc.code, rc.ptr as usize - inp.as_ptr() as usize), (range, code, at), "state, round {round}");
+                steps += 1;
+                // Decoding keeps `code < range`; a range of 0 cannot be left.
+                assert!(code < range);
+            }
+            assert!(at < LEN);
+        }
+        assert_eq!(steps, 4_500_000);
+    }
+
+    /// A prefetch must be harmless whatever the address.
+    #[test]
+    fn prefetch_takes_any_address() {
+        let x = [0u8; 64];
+        for p in [std::ptr::null(), x.as_ptr(), usize::MAX as *const u8, 0x10 as *const u8, (1u64 << 47) as usize as *const u8] {
+            prefetch(p);
+            prefetch(p.wrapping_sub(1 << 30));
+        }
+        assert_eq!(x, [0u8; 64]);
     }
 
     /// On x86-64, the assembly form of the division tail must give the same values as the

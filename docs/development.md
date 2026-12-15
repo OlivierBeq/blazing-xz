@@ -26,18 +26,21 @@ How the repository is organised, and how to build, test, benchmark and release i
 | `tests/xz-files/` | the sample files of the XZ Utils test suite (0BSD, see `ORIGIN` and `README` there) |
 | `examples/` | benchmark programs (see [Benchmarks](#benchmarks)) |
 | `benchmarks/compare.py` | interleaved comparison of saved builds |
+| `benchmarks/corpus.py` | writes the synthetic test files (see [Other processors](benchmarks.md#other-processors)) |
+| `benchmarks/portable.py` | builds several versions or feature sets, times them on the synthetic files and prints one table, on any machine |
 | `docs/` | this documentation, the [optimisation strategies](strategies.md) and the [performance measurements](benchmarks.md) |
 | `.cargo/config.toml` | release build aliases, one output folder per target |
-| `.github/workflows/` | `ci.yml` (lint and tests on every push), `macos.yml` (the same tests on macOS) and `release.yml` (wheels and publication) |
+| `.github/workflows/` | `ci.yml` (lint and tests on every push), `macos.yml` (the same tests on macOS), `release.yml` (wheels and publication) and `bench.yml` (timings on several kinds of processor, run by hand) |
 
 Modules of the library:
 
 | Module | Role |
 |---|---|
-| `lib.rs` | public API: `decompress`, `decompress_slice`, `decompress_file`, re-exports |
+| `lib.rs` | public API: `decompress`, `decompress_slice`, `decompress_file`, `decompress_to_vec`, re-exports |
 | `reader.rs` | `Reader` (`Read`/`BufRead`), format detection, the decode and read-ahead threads |
 | `pipe.rs` | streaming decode of `.xz`: the container is parsed while it is read |
 | `par.rs` | parallel decode of `.xz` at stream, block and dictionary-reset boundaries |
+| `direct.rs` | decode of an `.xz` file in memory straight into one buffer of its final size, which serves as the window (`decompress_to_vec`, the Python `decompress`) |
 | `container.rs` | `.xz` stream header and footer, block headers, index, `read_layout` |
 | `scan.rs` | LZMA2 chunk headers |
 | `block.rs` | the decoder of one block's chunk chain, on a flat sliding window |
@@ -61,6 +64,9 @@ Modules of the library:
   The bytes before the write position are the history, so a match copy never wraps around.
   When the buffer is full, its last dictionary-size bytes move back to the front; on Linux
   this moves memory pages instead of copying bytes.
+- **No window when the whole output is kept.** A caller that wants the output of a file in
+  one buffer gets it decoded straight into that buffer (`direct`): the file states its size,
+  each block's part of the buffer is that block's window, and no chunk is copied.
 - **Parallel where the file allows it.** Parts of a file that share no history are decoded at
   the same time by `par`: streams, blocks (as written by `xz -T0`), and the pieces between
   dictionary resets inside a block. A block without dictionary resets can only be decoded
@@ -99,8 +105,8 @@ tox                                    # ruff, pyroma and the Python tests in fr
 
 What the Rust tests cover:
 
-- every decoding path (`decompress`, `decompress_slice`, `Reader`, `par` with 1 and 4 threads,
-  input fed one byte at a time) on the 99 sample files of the XZ Utils test suite
+- every decoding path (`decompress`, `decompress_slice`, `decompress_to_vec`, `Reader`, `par`
+  with 1 and 4 threads, input fed one byte at a time) on the 99 sample files of the XZ Utils test suite
   (`upstream_files.rs`): good files must decode to the expected bytes, bad files must fail
   with the expected kind of error, and all paths must agree;
 - the decoder cases of the XZ Utils unit tests: variable-length integers, stream flags,
@@ -109,7 +115,10 @@ What the Rust tests cover:
 - round trips against `xz-native` for every preset, filter and check, multi-stream and
   multi-block files, random corruption and truncation (which must give an error, never wrong
   output), and the window and shadow modes (`roundtrip.rs`, `filter.rs`, `legacy.rs`,
-  `parallel.rs`, `reader.rs`, `shadow.rs`).
+  `parallel.rs`, `reader.rs`, `shadow.rs`);
+- the decode straight into the destination against the streaming decoder: the same bytes for
+  every valid file and the same error for every damaged one, with sizes that lie and matches
+  that reach out of their block (`direct.rs`, `direct_shadow.rs`).
 
 The tests also run on 32-bit x86 (`cargo test --release --target i686-unknown-linux-musl`) and,
 in the release workflow, on ARM64 and on big-endian IBM Z under emulation.

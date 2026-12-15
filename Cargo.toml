@@ -6,7 +6,7 @@ members = ["bindings"]
 [workspace.package]
 # Copied from `__version__` in python/blazing_xz/__init__.py by scripts/sync_version.py:
 # change it there, not here.
-version = "0.1.0"
+version = "0.2.0"
 
 [package]
 name = "blazing-xz"
@@ -38,6 +38,13 @@ name = "blazing_xz"
 [dependencies]
 # Pure Rust, no dependencies of its own. Used for its hardware-accelerated checksums.
 xz-native = "1.2"
+
+[features]
+# Other forms of the decode loop, to time on other processors; same output.
+# The range decoder carries `range >> 11` next to the range (see `Rc` in src/lzma.rs).
+split-range = []
+# A counter's update is computed (two shifts and a select) instead of read from a table.
+arith-update = []
 
 [dev-dependencies]
 rand = "0.9"
